@@ -9,6 +9,12 @@ import {
 
 export const DEFAULT_DEBOUNCE_MS = 2 * 60 * 1000;
 export const PERIODIC_SYNC_MINUTES = 15;
+export const KEEPALIVE_INTERVAL_MINUTES = 60;
+export const KEEPALIVE_PERIOD_MS = Object.freeze({
+  zhihu: 12 * 60 * 60 * 1000,
+  weibo: 24 * 60 * 60 * 1000,
+  twitter: 12 * 60 * 60 * 1000,
+});
 // A trailing debounce that is restarted by every change would never fire while
 // cookies keep changing.  Cap the total wait; the periodic sync is the fallback.
 export const MAX_DEBOUNCE_WAIT_MS = 10 * 60 * 1000;
@@ -32,6 +38,7 @@ export function createProviderState() {
     hash: null,
     lastSyncAt: null,
     lastUploadAt: null,
+    lastKeepAliveAt: null,
     lastResult: null,
     lastReason: null,
   };
@@ -40,6 +47,7 @@ export function createProviderState() {
 export function createDefaultState() {
   return {
     enabled: true,
+    keepAliveEnabled: true,
     providers: Object.fromEntries(PROVIDERS.map((provider) => [provider, createProviderState()])),
     lastUpdatedAt: null,
   };
@@ -78,12 +86,14 @@ export function sanitizeState(raw) {
           : null,
       lastSyncAt: safeTimestamp(candidate?.lastSyncAt),
       lastUploadAt: safeTimestamp(candidate?.lastUploadAt),
+      lastKeepAliveAt: safeTimestamp(candidate?.lastKeepAliveAt),
       lastResult: safeResult(candidate?.lastResult),
       lastReason: safeReason(candidate?.lastReason),
     };
   }
   return {
     enabled: raw.enabled !== false,
+    keepAliveEnabled: raw.keepAliveEnabled !== false,
     providers,
     lastUpdatedAt: safeTimestamp(raw.lastUpdatedAt),
   };
@@ -104,6 +114,9 @@ export function updateProviderState(rawState, provider, metadata = {}) {
     providerState.hash = metadata.hash;
   }
   providerState.lastSyncAt = safeTimestamp(metadata.now) ?? providerState.lastSyncAt;
+  if (metadata.lastKeepAliveAt !== undefined) {
+    providerState.lastKeepAliveAt = safeTimestamp(metadata.lastKeepAliveAt) ?? providerState.lastKeepAliveAt;
+  }
   if (metadata.result !== undefined && CONFIRMED_RESULTS.has(result.status)) {
     // The server just confirmed this Cookie; remember when.
     providerState.lastUploadAt = safeTimestamp(metadata.now) ?? providerState.lastUploadAt;
@@ -201,8 +214,18 @@ export function sanitizeActivity(raw) {
   };
 }
 
+export function isKeepAliveDue(providerState, provider, now = Date.now()) {
+  const period = KEEPALIVE_PERIOD_MS[provider];
+  if (!period) return false;
+  if (!providerState || !Number.isFinite(providerState.lastKeepAliveAt)) return true;
+  const age = now - providerState.lastKeepAliveAt;
+  return !Number.isFinite(age) || age < 0 || age >= period;
+}
+
 export function canSkipUpload(providerState, hash, reason, now) {
-  const automatic = reason === 'periodic' || (typeof reason === 'string' && reason.startsWith('cookie_changed:'));
+  const automatic =
+    reason === 'periodic' ||
+    (typeof reason === 'string' && (reason.startsWith('cookie_changed:') || reason.startsWith('keepalive:')));
   if (!automatic || !providerState || typeof hash !== 'string') return false;
   if (providerState.hash !== hash || !CONFIRMED_RESULTS.has(providerState.lastResult)) return false;
   const age = now - providerState.lastUploadAt;

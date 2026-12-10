@@ -171,6 +171,20 @@ button.primary:hover { background: var(--primary-strong); }
 .switch input:checked + .slider::after { transform: translateX(16px); }
 .switch input:focus-visible + .slider { outline: 2px solid var(--primary); outline-offset: 2px; }
 
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--card);
+}
+.toggle-title { font-size: 12px; font-weight: 600; }
+.toggle-desc { margin-top: 2px; font-size: 11px; color: var(--muted); line-height: 1.35; }
+
 .provider-actions { grid-column: 1 / -1; display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 .provider-actions .copy-cookie { margin: 0; }
 #diagnostics { margin-top: 16px; font-size: 12px; }

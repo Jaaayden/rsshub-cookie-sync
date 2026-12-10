@@ -129,7 +129,14 @@ class SyncService:
             return bool(fn(health_probe=self._health_probe))
         return bool(fn())
 
-    def _notify_send(self, title: str, body: str, *, level: str = "active") -> bool:
+    def _notify_send(
+        self,
+        title: str,
+        body: str,
+        *,
+        level: str = "active",
+        url: Optional[str] = None,
+    ) -> bool:
         if not self.notifier:
             return False
         effective_level = "passive" if level == "passive" or is_quiet_hours(self.config, self.clock.now()) else level
@@ -138,9 +145,13 @@ class SyncService:
             params = inspect.signature(fn).parameters
         except (TypeError, ValueError):
             params = {}
-        if "level" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return bool(fn(title, body, level=effective_level))
-        return bool(fn(title, body))
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: Dict[str, Any] = {}
+        if "level" in params or has_varkw:
+            kwargs["level"] = effective_level
+        if url is not None and ("url" in params or has_varkw):
+            kwargs["url"] = url
+        return bool(fn(title, body, **kwargs))
 
     def _safe_notification(
         self,
@@ -151,6 +162,7 @@ class SyncService:
         *,
         level: str = "active",
         cooldown: Optional[int] = None,
+        url: Optional[str] = None,
     ) -> bool:
         notifications = state.setdefault("notifications", {})
         last = notifications.get(event)
@@ -158,7 +170,7 @@ class SyncService:
         effective_cooldown = self.config.effective_repeat_cooldown if cooldown is None else cooldown
         if isinstance(last, (int, float)) and current - int(last) < effective_cooldown:
             return False
-        sent = self._notify_send(title, body, level=level)
+        sent = self._notify_send(title, body, level=level, url=url)
         # Record attempted event to de-duplicate even when Bark is temporarily
         # unavailable; a later recovery event communicates the useful state.
         notifications[event] = current
@@ -619,8 +631,18 @@ class SyncService:
         if provider == "zhihu":
             return "zhihu Cookie 已过期，请在 Edge 中打开 zhihu.com 重新登录，扩展会自动同步。"
         if provider == "weibo":
-            return "weibo Cookie 已过期，请在 Edge 中打开 m.weibo.cn 重新登录，扩展会自动同步。"
+            return "weibo Cookie 已过期，请打开 m.weibo.cn 刷新续签（通常无需重登），扩展会自动同步。"
         return provider + " 凭证已过期，请在 Edge 中重新登录，扩展会自动同步。"
+
+    @staticmethod
+    def _relogin_url(provider: str) -> Optional[str]:
+        if provider == "zhihu":
+            return "https://www.zhihu.com/"
+        if provider == "weibo":
+            return "https://m.weibo.cn/"
+        if provider == "twitter":
+            return "https://x.com/"
+        return None
 
     def _apply_route_result(
         self,
@@ -661,6 +683,7 @@ class SyncService:
                     "RSSHub 登录态已过期，需要重新登录",
                     self._relogin_hint(provider),
                     level="active",
+                    url=self._relogin_url(provider),
                 )
                 if sent:
                     active_alerts["route_auth:" + provider] = item.get("live_hash") or "expired"
@@ -842,6 +865,7 @@ class SyncService:
                                 "RSSHub 登录态失效，需要重新登录",
                                 provider + " 当前 Cookie 与候选 Cookie 均不可用，请在 Edge 重新登录。",
                                 level="active",
+                                url=self._relogin_url(provider),
                             )
                             if sent:
                                 active_alerts["auth_no_candidate:" + provider] = "expired"
@@ -854,6 +878,7 @@ class SyncService:
                             "RSSHub 登录态失效，需要重新登录",
                             provider + " 没有可用候选 Cookie，请在 Edge 重新登录。",
                             level="active",
+                            url=self._relogin_url(provider),
                         )
                         if sent:
                             active_alerts["auth_no_candidate:" + provider] = "expired"

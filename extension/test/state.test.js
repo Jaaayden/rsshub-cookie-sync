@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 
 import {
   DEFAULT_DEBOUNCE_MS,
+  KEEPALIVE_PERIOD_MS,
   MAX_DEBOUNCE_WAIT_MS,
   createDefaultActivity,
   createDefaultState,
   UPLOAD_REFRESH_MS,
   canSkipUpload,
   debounceFireAt,
+  isKeepAliveDue,
   nextDebounceAt,
   parseDebounceAlarm,
   sanitizeActivity,
@@ -40,9 +42,11 @@ test('default and persisted state contain metadata only', () => {
     hash: 'a'.repeat(64),
     lastSyncAt: 123,
     lastUploadAt: null,
+    lastKeepAliveAt: null,
     lastResult: 'promoted',
     lastReason: 'ok',
   });
+  assert.equal(sanitized.keepAliveEnabled, true);
   assert.equal(sanitized.providers.weibo.hash, null);
   assert.equal(sanitized.providers.weibo.lastReason, null);
   assert.equal(JSON.stringify(sanitized).includes('secret'), false);
@@ -59,6 +63,7 @@ test('provider updates persist hash and safe status but never a Cookie header', 
     hash: 'b'.repeat(64),
     lastSyncAt: 1700000000000,
     lastUploadAt: null,
+    lastKeepAliveAt: null,
     lastResult: 'candidate_saved',
     lastReason: 'ok',
   });
@@ -102,6 +107,7 @@ test('an unchanged Cookie is only re-uploaded on start-up, manual sync or after 
 
   assert.equal(canSkipUpload(provider, hash, 'periodic', now), true);
   assert.equal(canSkipUpload(provider, hash, 'cookie_changed:zhihu', now), true);
+  assert.equal(canSkipUpload(provider, hash, 'keepalive:weibo', now), true);
   // Different Cookie, or a trigger that must always reach the server.
   assert.equal(canSkipUpload(provider, 'd'.repeat(64), 'periodic', now), false);
   for (const reason of ['startup', 'installed', 'enabled', 'manual']) {
@@ -145,4 +151,13 @@ test('activity state sanitizes metadata only and strips arbitrary fields', () =>
     summary: { succeeded: 1, total: 2, allOk: false },
   });
   assert.equal(JSON.stringify(cleaned).includes('secret'), false);
+});
+
+test('isKeepAliveDue respects per-provider intervals', () => {
+  const now = 10_000_000_000;
+  assert.equal(isKeepAliveDue({ lastKeepAliveAt: null }, 'weibo', now), true);
+  assert.equal(isKeepAliveDue({ lastKeepAliveAt: now - KEEPALIVE_PERIOD_MS.zhihu + 1000 }, 'zhihu', now), false);
+  assert.equal(isKeepAliveDue({ lastKeepAliveAt: now - KEEPALIVE_PERIOD_MS.zhihu }, 'zhihu', now), true);
+  assert.equal(isKeepAliveDue({ lastKeepAliveAt: now - KEEPALIVE_PERIOD_MS.weibo + 1000 }, 'weibo', now), false);
+  assert.equal(isKeepAliveDue({ lastKeepAliveAt: now - KEEPALIVE_PERIOD_MS.weibo }, 'weibo', now), true);
 });

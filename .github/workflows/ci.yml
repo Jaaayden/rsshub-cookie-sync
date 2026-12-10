@@ -22,7 +22,7 @@ jobs:
         # The server and Native Messaging Host support Python 3.9+.  The
         # Native Host and its installer target macOS, so it is tested there too.
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python-version: '3.9'
           - os: ubuntu-latest
             python-version: '3.13'

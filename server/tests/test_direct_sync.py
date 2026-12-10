@@ -210,6 +210,14 @@ class DirectSyncTests(unittest.TestCase):
 
         self.transport.request = Mock(side_effect=fake_request)
         self.service.prober.probe_weibo = Mock(return_value=sync.ProbeResult('auth_failed', 200, 'config_logged_out'))
+        sent_urls = []
+        orig_send = self.notifier.send
+
+        def capture_send(title, body, *, level='active', url=None):
+            sent_urls.append(url)
+            return orig_send(title, body)
+
+        self.notifier.send = capture_send
         self.service.monitor()
         status = self.service.monitor()
         self.assertEqual(status['providers']['zhihu']['route_probe'], 'ok')
@@ -217,6 +225,7 @@ class DirectSyncTests(unittest.TestCase):
         self.assertEqual(status['providers']['weibo']['route_probe'], 'auth_failed')
         self.assertEqual(status['providers']['weibo']['route_error'], 'weibo_cookie_expired')
         self.assertTrue(any('m.weibo.cn' in body for _, body in self.notifier.events))
+        self.assertEqual(sent_urls, ['https://m.weibo.cn/'])
 
         # Now simulate Zhihu check-cookie failing and upstream confirming auth_failed.
         self.transport.request = Mock(return_value=sync.HTTPResponse(200, b'{"code":-1}'))

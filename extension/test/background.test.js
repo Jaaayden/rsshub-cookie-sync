@@ -69,12 +69,17 @@ function makeChrome({ initialStorage = {}, deferStorageGet = false, nativeConfig
     alarm: makeEvent(),
     cookieChanged: makeEvent(),
     message: makeEvent(),
+    tabUpdated: makeEvent(),
+    tabRemoved: makeEvent(),
   };
   const alarmCalls = [];
   const nativeMessages = [];
   const cookieReads = [];
   const permissionChecks = [];
   const badgeUpdates = [];
+  const tabCalls = [];
+  let normalWindows = [{ id: 101, focused: true, type: 'normal' }];
+  let nextTabId = 500;
   const storage = structuredClone(initialStorage);
   const pendingStorageGets = [];
   let permissionsGranted = true;
@@ -169,6 +174,44 @@ function makeChrome({ initialStorage = {}, deferStorageGet = false, nativeConfig
         return Promise.resolve();
       },
     },
+    tabs: {
+      onUpdated: {
+        listeners: events.tabUpdated.listeners,
+        addListener(listener) { events.tabUpdated.addListener(listener); },
+        removeListener(listener) {
+          const idx = events.tabUpdated.listeners.indexOf(listener);
+          if (idx >= 0) events.tabUpdated.listeners.splice(idx, 1);
+        },
+      },
+      onRemoved: {
+        listeners: events.tabRemoved.listeners,
+        addListener(listener) { events.tabRemoved.addListener(listener); },
+        removeListener(listener) {
+          const idx = events.tabRemoved.listeners.indexOf(listener);
+          if (idx >= 0) events.tabRemoved.listeners.splice(idx, 1);
+        },
+      },
+      create(details, callback) {
+        const id = nextTabId++;
+        tabCalls.push({ op: 'create', id, ...details });
+        callback({ id, status: 'loading', ...details });
+        setTimeout(() => {
+          events.tabUpdated.dispatch(id, { status: 'complete' });
+        }, 5);
+      },
+      get(tabId, callback) {
+        callback({ id: tabId, status: 'loading' });
+      },
+      remove(tabId, callback) {
+        tabCalls.push({ op: 'remove', tabId });
+        callback?.();
+      },
+    },
+    windows: {
+      getAll(_details, callback) {
+        callback(normalWindows);
+      },
+    },
   };
 
   return {
@@ -179,7 +222,11 @@ function makeChrome({ initialStorage = {}, deferStorageGet = false, nativeConfig
     cookieReads,
     permissionChecks,
     badgeUpdates,
+    tabCalls,
     storage,
+    setNormalWindows(value) {
+      normalWindows = value;
+    },
     setPermissionsGranted(value) {
       permissionsGranted = value;
     },
@@ -821,5 +868,84 @@ test('start-sync runs non-blockingly in background, updates badge, and ignores n
     assert.equal(fake.badgeUpdates.filter((entry) => entry.op === 'text').at(-1).text, '');
   } finally {
     globalThis.chrome = previousChrome;
+  }
+});
+
+test('keep-alive uses silent fetch for Zhihu/X and background tab for Weibo without leaking cookies', async () => {
+  const previousChrome = globalThis.chrome;
+  const previousFetch = globalThis.fetch;
+  const fake = makeChrome({ syncStatus: 'unchanged' });
+  const fetched = [];
+  globalThis.fetch = async (url, options) => {
+    fetched.push({ url, options });
+    return { ok: true, status: 200 };
+  };
+  globalThis.chrome = fake.chrome;
+  try {
+    await import(`../background.js?keepalive=${Date.now()}-${Math.random()}`);
+    await flush();
+
+    assert.ok(
+      fake.alarmCalls.some(
+        (call) => call.operation === 'create' && call.name === 'rsshub-cookie-sync:keepalive' && call.details.periodInMinutes === 60,
+      ),
+    );
+
+    const status = await sendMessage(fake.events.message, { type: 'run-keepalive', settleMs: 0 });
+    assert.equal(status.ok, true);
+    assert.equal(status.keepAliveEnabled, true);
+    assert.deepEqual(
+      fetched.map((item) => item.url),
+      ['https://www.zhihu.com/api/v4/me?include=is_realname', 'https://x.com/home'],
+    );
+    assert.ok(fetched.every((item) => item.options.credentials === 'include'));
+    assert.equal(fake.tabCalls.filter((c) => c.op === 'create').length, 1);
+    assert.deepEqual(
+      {
+        url: fake.tabCalls[0].url,
+        active: fake.tabCalls[0].active,
+        windowId: fake.tabCalls[0].windowId,
+      },
+      { url: 'https://m.weibo.cn/', active: false, windowId: 101 },
+    );
+    assert.equal(fake.tabCalls.filter((c) => c.op === 'remove').length, 1);
+    assert.equal(fake.storage.rsshubCookieSyncKeepAliveTab, null);
+    assert.ok(status.providers.zhihu.lastKeepAliveAt > 0);
+    assert.ok(status.providers.weibo.lastKeepAliveAt > 0);
+    assert.ok(status.providers.twitter.lastKeepAliveAt > 0);
+
+    // When no Edge window is open, Weibo keep-alive skips creating a window.
+    fake.setNormalWindows([]);
+    const beforeTabs = fake.tabCalls.length;
+    await sendMessage(fake.events.message, { type: 'run-keepalive', provider: 'weibo', settleMs: 0 });
+    assert.equal(fake.tabCalls.length, beforeTabs);
+
+    // Unpermitted provider is skipped without network or tab creation.
+    fake.setNormalWindows([{ id: 101, focused: true, type: 'normal' }]);
+    fake.setPermissionsGranted(false);
+    const beforeDeniedFetch = fetched.length;
+    await sendMessage(fake.events.message, { type: 'run-keepalive', settleMs: 0 });
+    assert.equal(fetched.length, beforeDeniedFetch);
+    assert.equal(fake.tabCalls.length, beforeTabs);
+
+    // Disabling keep-alive stops alarm-driven refreshes.
+    fake.setPermissionsGranted(true);
+    const disabled = await sendMessage(fake.events.message, { type: 'set-keepalive-enabled', enabled: false });
+    assert.equal(disabled.keepAliveEnabled, false);
+    fake.events.alarm.dispatch({ name: 'rsshub-cookie-sync:keepalive' });
+    await flush();
+    assert.equal(fetched.length, beforeDeniedFetch);
+
+    // Orphaned keep-alive tab ID persisted across worker restarts is cleaned on startup.
+    fake.storage.rsshubCookieSyncKeepAliveTab = 987;
+    fake.events.startup.dispatch();
+    await waitFor(
+      () => fake.tabCalls.some((call) => call.op === 'remove' && call.tabId === 987),
+      'startup should clean up orphaned keep-alive tab',
+    );
+    assert.equal(fake.storage.rsshubCookieSyncKeepAliveTab, null);
+  } finally {
+    globalThis.chrome = previousChrome;
+    globalThis.fetch = previousFetch;
   }
 });

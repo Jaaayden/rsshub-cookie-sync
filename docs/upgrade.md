@@ -1,8 +1,11 @@
-# 从旧版本升级到 v1.4.2
+# 从旧版本升级到 v1.5.0
 
 ## 这个版本改了什么
 
-- **修复重装后监控不再运行。** 之前服务端安装器重启监控定时器后，在已开机很久的服务器上定时器不会再触发，监控和 Bark 告警会一直停到下次重启。v1.4.2 的定时器在每次启动后 1 分钟运行一次，之后每 15 分钟一次。已按 v1.4.0/v1.4.1 装过的服务器，重新运行一遍服务端安装命令即可修复；在此之前可手动执行 `systemctl start rsshub-cookie-sync-monitor.service` 让它恢复。
+- **三站后台登录保活。** 扩展新增“后台登录保活”开关（默认开启）：每 12 小时通过静默 `fetch` 保持知乎与 X/Twitter 活跃；每 24 小时通过非激活后台标签页自动加载一次 `https://m.weibo.cn/` 触发微博 SSO 无感续签并在几秒后自动关闭（仅在已有正常浏览器窗口时执行，不抢焦点、不额外申请权限）。
+- **只同步核心登录态并合并单次 SSH 批量同步。** 知乎只同步 `d_c0; z_c0`、微博只保留核心登录字段，避免浏览时的追踪 Cookie 频繁触发重建；多站点手动或定时同步合并为单次 SSH 与最多一次容器重建，弹窗支持点击后立即关闭、通过扩展图标徽章展示进度与结果。
+- **降噪告警与快速就绪检测。** 服务端默认静默成功与恢复通知、支持 Bark 夜间免打扰与登录态过期直达链接、将巡检HTTP探测移出文件锁、在 `docker inspect` 显示 `running|starting` 时直接通过本机 `/healthz` 提速就绪判定，并新增 `/api/zhihu/check-cookie` 轻量巡检与微博 503 过期复核。
+- **v1.4.2 累积改进：** 修复重装后监控定时器停止的问题、保留已有 Bark 密钥、Native Host 改名为 `io.github.jaaayden.rsshub_cookie_sync`、安装器校验 `SHA256SUMS` 并改用 `rsshub_sync` Python 包。
 - **重装不再重复询问。** 服务端安装器会先沿用上次安装的 Compose 文件，不再先问当前目录里的其他项目；已配置 Bark 时只提示“已检测到 Bark 通知配置”，并询问是否更换设备密钥（默认不更换，换失败时原配置不变），不会再要求重新输入。v1.4.1 起，`status --json` 增加 `notifications.bark_configured`（仅布尔值，不含密钥）。
 - **Native Host 改名。** 注册名称从 `com.jayden.rsshub_cookie_sync` 改为 `io.github.jaaayden.rsshub_cookie_sync`。新版 Mac 安装器会同时保留旧名称的 manifest，所以**先更新 Mac Native Host，旧扩展照常可用**；但新扩展只认新名称，**不能先于 Native Host 更新**。
 - **安装器会校验下载内容。** 一键安装脚本现在下载 Release 的源码包和 `SHA256SUMS`，校验通过才会解压运行；校验失败时不会安装任何内容。
@@ -55,14 +58,14 @@ curl -fsSL https://github.com/Jaaayden/rsshub-cookie-sync/releases/latest/downlo
 
 ## 3. 更新 Edge 扩展
 
-1. 下载 [v1.4.2 扩展 ZIP](https://github.com/Jaaayden/rsshub-cookie-sync/releases/download/v1.4.2/rsshub-cookie-sync-extension.zip)，解压到临时目录。
+1. 下载 [v1.5.0 扩展 ZIP](https://github.com/Jaaayden/rsshub-cookie-sync/releases/download/v1.5.0/rsshub-cookie-sync-extension.zip)，解压到临时目录。
 2. 在 `edge://extensions` 找到 RSSHub Cookie Sync，确认原来加载的扩展目录。用解压后包含 `manifest.json` 的目录内文件替换原扩展目录中的对应文件，避免多套一层目录。
-3. 点击该扩展的“重新加载”，确认页面显示版本 **1.4.2**。不用移除再安装扩展；保留原目录和固定扩展 ID。
+3. 点击该扩展的“重新加载”，确认页面显示版本 **1.5.0**。不用移除再安装扩展；保留原目录和固定扩展 ID。
 4. 打开扩展，进入“连接设置”，点击“重新读取设置”，确认 Native Host 可用，服务器地址、端口和密钥文件名仍正确。如果提示 Native Host 不可用，说明第 2 步还没做或没成功：先完成第 2 步，再回来重新加载扩展。
 5. 点击“授权站点权限”，允许知乎和微博新增的精确 HTTP host 权限。Chromium 会根据 Cookie 的 `Secure` 属性检查对应 host 权限，因此这一步用于读取 `d_c0` 等非 Secure Cookie；扩展仍通过 HTTPS URL 查询 Cookie，不会用 HTTP 请求知乎或微博。升级旧于 v1.3.0 的版本时，也授予新增的 `x.com` 和 `twitter.com` 权限，并在同一个 Edge Default Profile 登录 [X](https://x.com)。
 6. 点击“立即同步”。确认知乎、微博（以及已配置 X 时的 X/Twitter）卡片出现结果后，恢复自动同步开关。
 
-可从 [v1.4.2 Release](https://github.com/Jaaayden/rsshub-cookie-sync/releases/tag/v1.4.2) 下载 `SHA256SUMS`；将其与 ZIP 放在同一目录后运行：
+可从 [v1.5.0 Release](https://github.com/Jaaayden/rsshub-cookie-sync/releases/tag/v1.5.0) 下载 `SHA256SUMS`；将其与 ZIP 放在同一目录后运行：
 
 ```sh
 grep ' rsshub-cookie-sync-extension.zip$' SHA256SUMS | shasum -a 256 -c -

@@ -14,6 +14,11 @@ from .transport import HTTPTransport
 
 
 ALLOWED_BARK_LEVELS = frozenset(("active", "timeSensitive", "passive"))
+ALLOWED_BARK_URLS = frozenset((
+    "https://www.zhihu.com/",
+    "https://m.weibo.cn/",
+    "https://x.com/",
+))
 
 
 def _resolve_timezone(name: str):
@@ -86,19 +91,29 @@ class BarkNotifier:
         endpoint, key = self._endpoint_and_key()
         return bool(endpoint and key)
 
-    def send(self, title: str, body: str, *, level: str = "active") -> bool:
+    def send(
+        self,
+        title: str,
+        body: str,
+        *,
+        level: str = "active",
+        url: Optional[str] = None,
+    ) -> bool:
         endpoint, key = self._endpoint_and_key()
         if not endpoint or not key:
             return False
         safe_level = level if level in ALLOWED_BARK_LEVELS else "active"
+        body_dict = {
+            "device_key": key,
+            "title": title[:120],
+            "body": body[:1000],
+            "level": safe_level,
+            "group": "rsshub-cookie-sync",
+        }
+        if isinstance(url, str) and url in ALLOWED_BARK_URLS:
+            body_dict["url"] = url
         payload = json.dumps(
-            {
-                "device_key": key,
-                "title": title[:120],
-                "body": body[:1000],
-                "level": safe_level,
-                "group": "rsshub-cookie-sync",
-            },
+            body_dict,
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")

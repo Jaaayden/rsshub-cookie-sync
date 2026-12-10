@@ -24,11 +24,13 @@ import {
 import {
   ACTIVITY_STORAGE_KEY,
   DEFAULT_DEBOUNCE_MS,
+  KEEPALIVE_INTERVAL_MINUTES,
   PERIODIC_SYNC_MINUTES,
   canSkipUpload,
   createDefaultActivity,
   createDefaultState,
   debounceFireAt,
+  isKeepAliveDue,
   parseDebounceAlarm,
   sanitizeActivity,
   sanitizeState,
@@ -37,9 +39,17 @@ import {
 
 const STORAGE_KEY = 'rsshubCookieSyncState';
 const PERIODIC_ALARM = 'rsshub-cookie-sync:periodic';
+const KEEPALIVE_ALARM = 'rsshub-cookie-sync:keepalive';
+const KEEPALIVE_TAB_CLEANUP_ALARM = 'rsshub-cookie-sync:cleanup-keepalive-tab';
+const KEEPALIVE_TAB_STORAGE_KEY = 'rsshubCookieSyncKeepAliveTab';
 const BADGE_CLEAR_ALARM = 'rsshub-cookie-sync:clear-badge';
 const DEBOUNCE_PREFIX = 'rsshub-cookie-sync:debounce:';
 const ACCEPTED_SYNC_RESULTS = new Set(['unchanged', 'candidate_saved', 'promoted']);
+const KEEPALIVE_URLS = Object.freeze({
+  zhihu: 'https://www.zhihu.com/api/v4/me?include=is_realname',
+  weibo: 'https://m.weibo.cn/',
+  twitter: 'https://x.com/home',
+});
 
 let state = createDefaultState();
 let activity = createDefaultActivity();
@@ -51,6 +61,7 @@ let stateWriteQueue = Promise.resolve();
 let activityWriteQueue = Promise.resolve();
 let syncQueue = Promise.resolve();
 let activeSyncPromise = null;
+let keepAlivePromise = null;
 
 class ExtensionApiError extends Error {
   constructor(code = 'api_error') {
@@ -613,9 +624,234 @@ async function ensurePeriodicAlarm() {
       PERIODIC_ALARM,
       { periodInMinutes: PERIODIC_SYNC_MINUTES },
     );
+    await invokeChrome(
+      chromeContext().alarms.create,
+      chromeContext().alarms,
+      KEEPALIVE_ALARM,
+      { delayInMinutes: 10, periodInMinutes: KEEPALIVE_INTERVAL_MINUTES },
+    );
   } catch {
     safeLog('alarm_setup_failed');
   }
+}
+
+async function setKeepAliveTabId(tabId) {
+  try {
+    await callChrome(
+      chromeContext().storage.local.set,
+      chromeContext().storage.local,
+      { [KEEPALIVE_TAB_STORAGE_KEY]: Number.isInteger(tabId) ? tabId : null },
+    );
+  } catch {
+    // Best-effort cleanup tracking only.
+  }
+}
+
+async function cleanupOrphanKeepAliveTab() {
+  const browser = chromeContext();
+  try {
+    const stored = await callChrome(
+      browser.storage.local.get,
+      browser.storage.local,
+      KEEPALIVE_TAB_STORAGE_KEY,
+    );
+    const tabId = stored?.[KEEPALIVE_TAB_STORAGE_KEY];
+    if (Number.isInteger(tabId) && typeof browser?.tabs?.remove === 'function') {
+      try {
+        await callChrome(browser.tabs.remove, browser.tabs, tabId);
+      } catch {
+        // Tab may already have been closed by the user or a previous cleanup.
+      }
+    }
+    if (tabId !== null && tabId !== undefined) {
+      await setKeepAliveTabId(null);
+    }
+  } catch {
+    // Ignore cleanup errors.
+  }
+}
+
+async function keepAliveFetch(url, timeoutMs = 15000) {
+  if (typeof globalThis.fetch !== 'function') return false;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => { controller.abort(); }, timeoutMs) : null;
+  try {
+    const response = await globalThis.fetch(url, {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    return Boolean(response && response.ok);
+  } catch {
+    return false;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+function waitForTabComplete(tabId, maxWaitMs = 20000) {
+  const tabs = chromeContext()?.tabs;
+  if (!tabs?.onUpdated?.addListener) {
+    return new Promise((resolve) => setTimeout(resolve, Math.min(maxWaitMs, 1000)));
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const onUpdated = (updatedTabId, changeInfo) => {
+      if (updatedTabId === tabId && changeInfo?.status === 'complete') {
+        finish();
+      }
+    };
+    const onRemoved = (removedTabId) => {
+      if (removedTabId === tabId) {
+        finish();
+      }
+    };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      try {
+        tabs.onUpdated?.removeListener?.(onUpdated);
+        tabs.onRemoved?.removeListener?.(onRemoved);
+      } catch {
+        // Ignore listener teardown issues.
+      }
+      resolve();
+    };
+    tabs.onUpdated.addListener(onUpdated);
+    tabs.onRemoved?.addListener?.(onRemoved);
+    timer = setTimeout(finish, maxWaitMs);
+    if (typeof tabs.get === 'function') {
+      void callChrome(tabs.get, tabs, tabId).then(
+        (tab) => {
+          if (tab?.status === 'complete') finish();
+        },
+        () => {
+          finish();
+        },
+      );
+    }
+  });
+}
+
+async function keepAliveWeiboTab({ settleMs = 4000, maxWaitMs = 20000 } = {}) {
+  const browser = chromeContext();
+  if (typeof browser?.tabs?.create !== 'function' || typeof browser?.tabs?.remove !== 'function') {
+    return { ok: false, skipped: true };
+  }
+  let windowId;
+  if (typeof browser?.windows?.getAll === 'function') {
+    try {
+      const windows = await callChrome(browser.windows.getAll, browser.windows, { windowTypes: ['normal'] });
+      if (!Array.isArray(windows) || windows.length === 0) {
+        return { ok: false, skipped: true };
+      }
+      const chosen = windows.find((win) => win.focused && Number.isInteger(win.id))
+        ?? windows.find((win) => Number.isInteger(win.id));
+      windowId = chosen?.id;
+    } catch {
+      return { ok: false, skipped: true };
+    }
+  }
+
+  let tab;
+  try {
+    tab = await callChrome(browser.tabs.create, browser.tabs, {
+      url: KEEPALIVE_URLS.weibo,
+      active: false,
+      ...(windowId !== undefined ? { windowId } : {}),
+    });
+  } catch {
+    return { ok: false };
+  }
+  if (!Number.isInteger(tab?.id)) {
+    return { ok: false };
+  }
+
+  await setKeepAliveTabId(tab.id);
+  try {
+    await invokeChrome(browser.alarms.create, browser.alarms, KEEPALIVE_TAB_CLEANUP_ALARM, {
+      when: Date.now() + 60 * 1000,
+    });
+  } catch {
+    // Ignore cleanup alarm scheduling errors.
+  }
+
+  try {
+    await waitForTabComplete(tab.id, maxWaitMs);
+    if (settleMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, settleMs));
+    }
+    return { ok: true };
+  } finally {
+    try {
+      await callChrome(browser.tabs.remove, browser.tabs, tab.id);
+    } catch {
+      // Tab may have already closed.
+    }
+    await setKeepAliveTabId(null);
+    try {
+      await invokeChrome(browser.alarms.clear, browser.alarms, KEEPALIVE_TAB_CLEANUP_ALARM);
+    } catch {
+      // Ignore cleanup alarm clear errors.
+    }
+  }
+}
+
+async function keepAliveProvider(provider, options = {}) {
+  let granted = false;
+  try {
+    granted = await hasProviderPermission(provider);
+  } catch {
+    return { status: 'permission_check_failed' };
+  }
+  if (!granted) return { status: 'permission_required' };
+
+  if (provider === 'weibo') {
+    const tabResult = await keepAliveWeiboTab(options);
+    if (tabResult.skipped) return { status: 'skipped_no_window' };
+    if (!tabResult.ok) return { status: 'error' };
+    await recordProvider('weibo', { lastKeepAliveAt: Date.now() });
+    void automaticSync('keepalive:weibo', ['weibo']);
+    return { status: 'ok' };
+  }
+
+  const ok = await keepAliveFetch(KEEPALIVE_URLS[provider]);
+  if (!ok) return { status: 'error' };
+  await recordProvider(provider, { lastKeepAliveAt: Date.now() });
+  void automaticSync(`keepalive:${provider}`, [provider]);
+  return { status: 'ok' };
+}
+
+function runKeepAlive({ providers = PROVIDERS, force = false, settleMs, maxWaitMs } = {}) {
+  if (keepAlivePromise) return keepAlivePromise;
+  const run = (async () => {
+    await loadState();
+    if (!state.enabled || !state.keepAliveEnabled) {
+      return { status: 'paused' };
+    }
+    const results = {};
+    for (const provider of providers) {
+      const now = Date.now();
+      if (!force && !isKeepAliveDue(state.providers[provider], provider, now)) {
+        results[provider] = { status: 'not_due' };
+        continue;
+      }
+      results[provider] = await keepAliveProvider(provider, {
+        ...(settleMs !== undefined ? { settleMs } : {}),
+        ...(maxWaitMs !== undefined ? { maxWaitMs } : {}),
+      });
+    }
+    return results;
+  })();
+  keepAlivePromise = run.finally(() => {
+    if (keepAlivePromise === run) {
+      keepAlivePromise = null;
+    }
+  });
+  return keepAlivePromise;
 }
 
 async function scheduleDebounce(provider) {
@@ -656,10 +892,18 @@ async function getStatus() {
   await loadState();
   return {
     enabled: state.enabled,
+    keepAliveEnabled: state.keepAliveEnabled,
     permissions: await getPermissionsStatus(),
     providers: state.providers,
     activity,
   };
+}
+
+async function setKeepAliveEnabled(enabled) {
+  await loadState();
+  const nextState = { ...state, keepAliveEnabled: enabled === true };
+  await persistState(nextState);
+  return getStatus();
 }
 
 async function startBackgroundManualSync(providers = PROVIDERS) {
@@ -722,6 +966,20 @@ async function handleMessage(message) {
       return { ok: true, ...(await getStatus()) };
     case 'set-enabled':
       return { ok: true, ...(await setEnabled(message.enabled)) };
+    case 'set-keepalive-enabled':
+      return { ok: true, ...(await setKeepAliveEnabled(message.enabled)) };
+    case 'run-keepalive': {
+      if (message.provider !== undefined && !PROVIDERS.includes(message.provider)) {
+        return { ok: false, error: 'invalid_provider' };
+      }
+      const settleMs = Number.isFinite(message.settleMs) ? Math.max(0, Math.min(message.settleMs, 10000)) : undefined;
+      await runKeepAlive({
+        providers: message.provider ? [message.provider] : PROVIDERS,
+        force: true,
+        ...(settleMs !== undefined ? { settleMs } : {}),
+      });
+      return { ok: true, ...(await getStatus()) };
+    }
     default:
       return { ok: false, error: 'unsupported_request' };
   }
@@ -735,6 +993,7 @@ function registerListeners() {
     void ensurePeriodicAlarm().then(() => automaticSync('installed'));
   });
   browser.runtime.onStartup?.addListener(() => {
+    void cleanupOrphanKeepAliveTab();
     void ensurePeriodicAlarm();
     void automaticSync('startup');
   });
@@ -742,6 +1001,14 @@ function registerListeners() {
     if (!alarm || typeof alarm.name !== 'string') return;
     if (alarm.name === PERIODIC_ALARM) {
       void automaticSync('periodic');
+      return;
+    }
+    if (alarm.name === KEEPALIVE_ALARM) {
+      void runKeepAlive();
+      return;
+    }
+    if (alarm.name === KEEPALIVE_TAB_CLEANUP_ALARM) {
+      void cleanupOrphanKeepAliveTab();
       return;
     }
     if (alarm.name === BADGE_CLEAR_ALARM) {

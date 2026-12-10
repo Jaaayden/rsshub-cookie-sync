@@ -30,6 +30,7 @@ const REASON_LABELS = Object.freeze({
 });
 
 const enabledElement = document.querySelector('#enabled');
+const keepAliveElement = document.querySelector('#keepalive-enabled');
 const grantButton = document.querySelector('#grant');
 const refreshButton = document.querySelector('#refresh');
 const syncButton = document.querySelector('#sync');
@@ -196,6 +197,9 @@ function renderStatus(status) {
   wasSyncing = isBusy;
   syncing = isBusy;
   enabledElement.checked = status?.enabled !== false;
+  if (keepAliveElement) {
+    keepAliveElement.checked = status?.keepAliveEnabled !== false;
+  }
   providersElement.replaceChildren();
   for (const provider of PROVIDERS) {
     providersElement.append(
@@ -311,6 +315,21 @@ enabledElement.addEventListener('change', async () => {
     showNotice('更新开关失败，请重试。', 'error');
   } finally {
     enabledElement.disabled = false;
+  }
+});
+
+keepAliveElement?.addEventListener('change', async () => {
+  keepAliveElement.disabled = true;
+  try {
+    const response = await sendMessage({ type: 'set-keepalive-enabled', enabled: keepAliveElement.checked });
+    if (!response?.ok) throw new Error('toggle_failed');
+    renderStatus(response);
+    showNotice(keepAliveElement.checked ? '后台登录保活已启用。' : '后台登录保活已暂停。', 'success');
+  } catch {
+    keepAliveElement.checked = !keepAliveElement.checked;
+    showNotice('更新保活开关失败，请重试。', 'error');
+  } finally {
+    keepAliveElement.disabled = false;
   }
 });
 

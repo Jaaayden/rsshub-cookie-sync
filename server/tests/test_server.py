@@ -1155,7 +1155,11 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual(result.kind, "auth_failed")
 
     def test_bark_posts_device_key_in_json_body_to_fixed_endpoint(self):
-        transport = QueueTransport([HTTPResponse(200, b'{"code":200}')])
+        transport = QueueTransport([
+            HTTPResponse(200, b'{"code":200}'),
+            HTTPResponse(200, b'{"code":200}'),
+            HTTPResponse(200, b'{"code":200}'),
+        ])
         config = RuntimeConfig(
             compose_file=self.compose,
             live_env=self.live,
@@ -1168,7 +1172,8 @@ class ServerTests(unittest.TestCase):
         )
         config.validate()
 
-        self.assertTrue(BarkNotifier(config, transport=transport).send("title", "body"))
+        notifier = BarkNotifier(config, transport=transport)
+        self.assertTrue(notifier.send("title", "body"))
         method, url, headers, body = transport.requests[0]
         payload = json.loads(body.decode("utf-8"))
         self.assertEqual(method, "POST")
@@ -1176,6 +1181,17 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn("test-device-key", url)
         self.assertNotIn("Cookie", headers)
         self.assertEqual(payload["device_key"], "test-device-key")
+        self.assertNotIn("url", payload)
+
+        # Allow-listed login URL is forwarded, arbitrary URL is stripped.
+        self.assertTrue(notifier.send("title", "body", level="passive", url="https://m.weibo.cn/"))
+        payload_allowed = json.loads(transport.requests[1][3].decode("utf-8"))
+        self.assertEqual(payload_allowed["level"], "passive")
+        self.assertEqual(payload_allowed["url"], "https://m.weibo.cn/")
+
+        self.assertTrue(notifier.send("title", "body", url="https://evil.example/phish"))
+        payload_blocked = json.loads(transport.requests[2][3].decode("utf-8"))
+        self.assertNotIn("url", payload_blocked)
 
     def test_transaction_recovery_restores_previous_env(self):
         old_data = self.live.read_bytes()
