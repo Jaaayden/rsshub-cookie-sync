@@ -24,7 +24,17 @@ class DirectSyncTests(unittest.TestCase):
 
     def test_direct_updates_both_blocked_providers_without_upstream(self):
         result = self.service.apply(self.request(zhihu='z_c0=synthetic-direct', twitter='auth_token=synthetic-direct'))
-        self.assertEqual(result, {'status': 'promoted', 'reason': 'direct_sync'})
+        self.assertEqual(
+            result,
+            {
+                'status': 'promoted',
+                'reason': 'direct_sync',
+                'providers': {
+                    'zhihu': {'status': 'promoted', 'reason': 'direct_sync'},
+                    'twitter': {'status': 'promoted', 'reason': 'direct_sync'},
+                },
+            },
+        )
         values = sync.parse_env(self.live.read_bytes())
         self.assertEqual(values['ZHIHU_COOKIES'], 'z_c0=synthetic-direct')
         self.assertEqual(values['TWITTER_AUTH_TOKEN'], 'synthetic-direct')
@@ -35,7 +45,15 @@ class DirectSyncTests(unittest.TestCase):
         for provider in ('zhihu', 'twitter'):
             self.assertEqual(state['providers'][provider]['last_probe'], 'unknown')
             self.assertIsNone(state['providers'][provider]['last_success_at'])
-        self.assertTrue(all('未验证上游' in body for _, body in self.notifier.events))
+        # Success notifications are silent by default.
+        self.assertEqual(self.notifier.events, [])
+
+        # Opt-in notify_on_success emits a passive notification.
+        self.service.config = replace(self.config, notify_on_success=True)
+        result2 = self.service.apply(self.request(zhihu='z_c0=synthetic-direct-2'))
+        self.assertEqual(result2, {'status': 'promoted', 'reason': 'direct_sync'})
+        self.assertEqual(len(self.notifier.events), 1)
+        self.assertIn('未验证上游', self.notifier.events[0][1])
 
     def test_unchanged_removes_stale_candidate_without_recreate(self):
         self.service._save_candidate('zhihu', 'z_c0=stale')
@@ -123,7 +141,8 @@ class DirectSyncTests(unittest.TestCase):
         status = self.service.monitor()
         self.assertEqual(status['providers']['zhihu']['route_probe'], 'ok')
         self.assertEqual(status['providers']['zhihu']['last_probe'], 'unknown')
-        self.assertEqual(len(self.notifier.events), 2)
+        # Recovery notification is silent by default.
+        self.assertEqual(len(self.notifier.events), 1)
         self.assertEqual(old, self.live.read_bytes())
         self.assertEqual(self.docker.calls, [])
         self.assertNotIn('headers', self.transport.request.call_args.kwargs)
@@ -166,9 +185,11 @@ class DirectSyncTests(unittest.TestCase):
 
     def test_route_config_validation_and_old_state_migration(self):
         for route in ('https://example.com/zhihu/a', '//example.com', '/weibo/user/a',
-                      '/zhihu/../healthz', '/zhihu/a?key=private', '/zhihu/a#x', '/zhihu/a\n'):
+                      '/zhihu/../healthz', '/zhihu/a?key=private', '/zhihu/a#x', '/zhihu/a\n',
+                      '/api/weibo/check-cookie'):
             with self.subTest(route=route), self.assertRaises(sync.SyncError):
                 replace(self.config, rsshub_routes={'zhihu': route}).validate()
+        replace(self.config, rsshub_routes={'zhihu': '/api/zhihu/check-cookie'}).validate()
         data = {'providers': {'zhihu': {'rsshub_route': '/zhihu/people/activities/example'}}}
         sync.atomic_write(self.config.config_file, json.dumps(data).encode())
         loaded = sync.RuntimeConfig.from_file(self.config.config_file)
@@ -176,3 +197,46 @@ class DirectSyncTests(unittest.TestCase):
         self.assertEqual(loaded.rsshub_routes, {'zhihu': '/zhihu/people/activities/example'})
         merged = sync._merge_state({'version': 1, 'providers': {'zhihu': {'last_probe': 'ok'}}})
         self.assertEqual(merged['providers']['zhihu']['route_probe'], 'unknown')
+
+    def test_zhihu_check_cookie_endpoint_and_weibo_503_expired_detection(self):
+        self.config.rsshub_routes['zhihu'] = '/api/zhihu/check-cookie'
+        self.config.rsshub_routes['weibo'] = '/weibo/user/12345'
+        self.service._health_probe = Mock(return_value=sync.ProbeResult('ok', 200, 'ok'))
+
+        def fake_request(url, timeout=20, max_body_bytes=None):
+            if '/api/zhihu/check-cookie' in url:
+                return sync.HTTPResponse(200, b'{"code":0}')
+            return sync.HTTPResponse(503, b'<html>503</html>')
+
+        self.transport.request = Mock(side_effect=fake_request)
+        self.service.prober.probe_weibo = Mock(return_value=sync.ProbeResult('auth_failed', 200, 'config_logged_out'))
+        self.service.monitor()
+        status = self.service.monitor()
+        self.assertEqual(status['providers']['zhihu']['route_probe'], 'ok')
+        self.assertIsNone(status['providers']['zhihu']['route_error'])
+        self.assertEqual(status['providers']['weibo']['route_probe'], 'auth_failed')
+        self.assertEqual(status['providers']['weibo']['route_error'], 'weibo_cookie_expired')
+        self.assertTrue(any('m.weibo.cn' in body for _, body in self.notifier.events))
+
+        # Now simulate Zhihu check-cookie failing and upstream confirming auth_failed.
+        self.transport.request = Mock(return_value=sync.HTTPResponse(200, b'{"code":-1}'))
+        self.service.prober.probe_zhihu = Mock(return_value=sync.ProbeResult('auth_failed', 401, 'http_401'))
+        self.service.prober.probe_weibo = Mock(return_value=sync.ProbeResult('transient', 429, 'http_429'))
+        status = self.service.monitor()
+        self.assertEqual(status['providers']['zhihu']['route_probe'], 'auth_failed')
+        self.assertEqual(status['providers']['zhihu']['route_error'], 'zhihu_cookie_expired')
+
+    def test_monitor_unlocked_probes_do_not_clobber_concurrent_apply(self):
+        self.config.rsshub_routes['zhihu'] = '/api/zhihu/check-cookie'
+        self.service._health_probe = Mock(return_value=sync.ProbeResult('ok', 200, 'ok'))
+
+        def probe_and_concurrent_apply(url, timeout=20, max_body_bytes=None):
+            # Simulate apply() updating ZHIHU_COOKIES while monitor() is probing without the lock.
+            self.service.apply(self.request(zhihu='z_c0=concurrent-fresh'))
+            return sync.HTTPResponse(500, b'error')
+
+        self.transport.request = Mock(side_effect=probe_and_concurrent_apply)
+        status = self.service.monitor()
+        self.assertEqual(sync.parse_env(self.live.read_bytes())['ZHIHU_COOKIES'], 'z_c0=concurrent-fresh')
+        self.assertEqual(status['providers']['zhihu']['route_failures'], 0)
+        self.assertEqual(status['providers']['zhihu']['route_probe'], 'unknown')

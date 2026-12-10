@@ -90,4 +90,8 @@ ALLOWED_ERROR_CODES = {
     "promotion_failed_rolled_back",
     "promotion_failed_rollback_failed",
     "post_probe_transient",
+    "route_cookie_expired",
+    "route_check_failed",
+    "zhihu_cookie_expired",
+    "weibo_cookie_expired",
 }

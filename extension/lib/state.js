@@ -153,6 +153,54 @@ export function debounceFireAt(now, firstChangeAt, delayMs = DEFAULT_DEBOUNCE_MS
  * is a periodic or cookie-change check. Start-up, enabling and manual syncs
  * always upload.
  */
+export const ACTIVITY_STORAGE_KEY = 'rsshubCookieSyncActivity';
+
+export function createDefaultActivity() {
+  return {
+    inProgress: false,
+    trigger: null,
+    providers: [],
+    startedAt: null,
+    completedAt: null,
+    summary: null,
+  };
+}
+
+export function sanitizeActivity(raw) {
+  const defaults = createDefaultActivity();
+  if (!raw || typeof raw !== 'object') return defaults;
+  const trigger = raw.trigger === 'manual' || raw.trigger === 'automatic' ? raw.trigger : null;
+  const providers = Array.isArray(raw.providers)
+    ? [...new Set(raw.providers.filter((provider) => PROVIDERS.includes(provider)))]
+    : [];
+  const rawSummary = raw.summary;
+  let summary = null;
+  if (
+    rawSummary &&
+    typeof rawSummary === 'object' &&
+    Number.isInteger(rawSummary.succeeded) &&
+    Number.isInteger(rawSummary.total) &&
+    rawSummary.succeeded >= 0 &&
+    rawSummary.total >= 0 &&
+    rawSummary.succeeded <= rawSummary.total &&
+    typeof rawSummary.allOk === 'boolean'
+  ) {
+    summary = {
+      succeeded: rawSummary.succeeded,
+      total: rawSummary.total,
+      allOk: rawSummary.allOk,
+    };
+  }
+  return {
+    inProgress: raw.inProgress === true,
+    trigger,
+    providers,
+    startedAt: safeTimestamp(raw.startedAt),
+    completedAt: safeTimestamp(raw.completedAt),
+    summary,
+  };
+}
+
 export function canSkipUpload(providerState, hash, reason, now) {
   const automatic = reason === 'periodic' || (typeof reason === 'string' && reason.startsWith('cookie_changed:'));
   if (!automatic || !providerState || typeof hash !== 'string') return false;

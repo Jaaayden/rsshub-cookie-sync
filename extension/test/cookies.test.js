@@ -3,10 +3,14 @@ import assert from 'node:assert/strict';
 
 import {
   COOKIE_TARGETS,
+  WEIBO_SYNC_COOKIE_NAMES,
+  ZHIHU_SYNC_COOKIE_NAMES,
   applicableCookies,
   cookieAppliesToTarget,
   fingerprint,
   isCookieTargetUrl,
+  isSyncRelevantCookieChange,
+  prepareWeiboSyncHeader,
   prepareZhihuSyncHeader,
   serializeCookieHeader,
   sha256Hex,
@@ -75,7 +79,7 @@ test('serialization is stable, preserves equals and retains distinct duplicate n
   assert.equal(serializeCookieHeader([]), '');
 });
 
-test('Zhihu sync preserves device, login and other cookies but refreshes the challenge token in RSSHub', () => {
+test('Zhihu sync retains only core device and login cookies while copy retains full header', () => {
   const records = [
     cookie({ name: '_xsrf', value: 'fake-xsrf', domain: '.zhihu.com', hostOnly: false, secure: false }),
     cookie({ name: 'd_c0', value: 'fake-device=|1234567890', domain: '.zhihu.com', hostOnly: false, secure: false }),
@@ -87,8 +91,9 @@ test('Zhihu sync preserves device, login and other cookies but refreshes the cha
   ];
   const raw = serializeCookieHeader(applicableCookies('zhihu', records));
   assert.ok(raw.includes('__zse_ck=fake-browser-challenge'), 'copy/collection retains the original header');
+  assert.ok(raw.includes('_xsrf=fake-xsrf'), 'copy/collection retains tracking cookies');
   assert.deepEqual(prepareZhihuSyncHeader(raw), {
-    header: 'SESSIONID=fake-session; _xsrf=fake-xsrf; d_c0=fake-device=|1234567890; z_c0=fake-login=a=b',
+    header: 'd_c0=fake-device=|1234567890; z_c0=fake-login=a=b',
   });
 });
 
@@ -106,8 +111,24 @@ test('Zhihu sync rejects incomplete or conflicting device/login cookies before u
     assert.deepEqual(prepareZhihuSyncHeader(header), { error: 'zhihu_ambiguous_session' });
   }
   assert.deepEqual(prepareZhihuSyncHeader('d_c0=fake-device; z_c0=fake-login; z_c0=fake-login'), {
-    header: 'd_c0=fake-device; z_c0=fake-login; z_c0=fake-login',
+    header: 'd_c0=fake-device; z_c0=fake-login',
   });
+});
+
+test('Weibo sync keeps only core session cookies and change filter ignores tracking noise', () => {
+  assert.deepEqual(ZHIHU_SYNC_COOKIE_NAMES, ['d_c0', 'z_c0']);
+  assert.deepEqual(WEIBO_SYNC_COOKIE_NAMES, ['ALF', 'SCF', 'SUB', 'SUBP', 'SSOLoginState']);
+  assert.deepEqual(
+    prepareWeiboSyncHeader('M_WEIBOCN_PARAMS=noise; SUB=sub-val; SUBP=subp-val; XSRF-TOKEN=x'),
+    { header: 'SUB=sub-val; SUBP=subp-val' },
+  );
+  assert.deepEqual(prepareWeiboSyncHeader('M_WEIBOCN_PARAMS=noise; XSRF-TOKEN=x'), {
+    error: 'missing_cookie',
+  });
+  assert.equal(isSyncRelevantCookieChange('zhihu', cookie({ name: 'BEC', domain: '.zhihu.com', hostOnly: false })), false);
+  assert.equal(isSyncRelevantCookieChange('zhihu', cookie({ name: 'd_c0', domain: '.zhihu.com', hostOnly: false, secure: false })), true);
+  assert.equal(isSyncRelevantCookieChange('weibo', cookie({ name: 'M_WEIBOCN_PARAMS', domain: '.weibo.cn', hostOnly: false })), false);
+  assert.equal(isSyncRelevantCookieChange('weibo', cookie({ name: 'SUB', domain: '.weibo.cn', hostOnly: false })), true);
 });
 
 test('malformed cookie parts and injected controls are rejected', () => {

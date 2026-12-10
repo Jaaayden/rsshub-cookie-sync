@@ -74,6 +74,7 @@ function makeChrome({ initialStorage = {}, deferStorageGet = false, nativeConfig
   const nativeMessages = [];
   const cookieReads = [];
   const permissionChecks = [];
+  const badgeUpdates = [];
   const storage = structuredClone(initialStorage);
   const pendingStorageGets = [];
   let permissionsGranted = true;
@@ -154,6 +155,20 @@ function makeChrome({ initialStorage = {}, deferStorageGet = false, nativeConfig
         return Promise.resolve(true);
       },
     },
+    action: {
+      setBadgeText(details) {
+        badgeUpdates.push({ op: 'text', ...details });
+        return Promise.resolve();
+      },
+      setBadgeBackgroundColor(details) {
+        badgeUpdates.push({ op: 'color', ...details });
+        return Promise.resolve();
+      },
+      setTitle(details) {
+        badgeUpdates.push({ op: 'title', ...details });
+        return Promise.resolve();
+      },
+    },
   };
 
   return {
@@ -163,6 +178,7 @@ function makeChrome({ initialStorage = {}, deferStorageGet = false, nativeConfig
     nativeMessages,
     cookieReads,
     permissionChecks,
+    badgeUpdates,
     storage,
     setPermissionsGranted(value) {
       permissionsGranted = value;
@@ -205,10 +221,11 @@ test('background lifecycle schedules install/startup/periodic/debounced sync saf
     const initialMessages = fake.nativeMessages.length;
     fake.events.installed.dispatch({ reason: 'install' });
     await waitFor(
-      () => fake.nativeMessages.length >= initialMessages + 3,
-      'install should try all providers',
+      () => fake.nativeMessages.length >= initialMessages + 1,
+      'install should upload all providers in one batch',
     );
-    assert.ok(fake.nativeMessages.length >= initialMessages + 3, 'install should try all providers');
+    assert.equal(fake.nativeMessages.length, initialMessages + 1, 'install should batch all providers into one SSH call');
+    assert.deepEqual(Object.keys(fake.nativeMessages.at(-1).payload.providers), ['zhihu', 'weibo', 'twitter']);
     assert.ok(
       fake.permissionChecks.some(
         ({ origins }) => origins.includes('https://zhihu.com/*') && origins.includes('https://www.zhihu.com/*'),
@@ -225,18 +242,18 @@ test('background lifecycle schedules install/startup/periodic/debounced sync saf
     const afterInstall = fake.nativeMessages.length;
     fake.events.startup.dispatch();
     await waitFor(
-      () => fake.nativeMessages.length >= afterInstall + 3,
-      'startup should try all providers',
+      () => fake.nativeMessages.length >= afterInstall + 1,
+      'startup should upload all providers in one batch',
     );
-    assert.ok(fake.nativeMessages.length >= afterInstall + 3, 'startup should try all providers');
+    assert.equal(fake.nativeMessages.length, afterInstall + 1, 'startup should batch all providers');
 
     const afterStartup = fake.nativeMessages.length;
     fake.events.alarm.dispatch({ name: 'rsshub-cookie-sync:periodic' });
     await waitFor(
-      () => fake.nativeMessages.length >= afterStartup + 3,
-      'periodic alarm should try all providers',
+      () => fake.nativeMessages.length >= afterStartup + 1,
+      'periodic alarm should upload all providers in one batch',
     );
-    assert.ok(fake.nativeMessages.length >= afterStartup + 3, 'periodic alarm should try all providers');
+    assert.equal(fake.nativeMessages.length, afterStartup + 1, 'periodic alarm should batch all providers');
 
     const beforeDebounce = fake.nativeMessages.length;
     const debounceCreatesBeforeFirstEvent = fake.alarmCalls.filter(
@@ -462,7 +479,7 @@ test('旧 HTTPS 授权不能静默同步残缺知乎 Cookie，补齐权限后保
     fake.setGrantedOrigins(COOKIE_PERMISSION_ORIGINS);
     const synced = await sendMessage(fake.events.message, { type: 'sync-provider', provider: 'zhihu' });
     const header = fake.nativeMessages.at(-1).payload.providers.zhihu.cookieHeader;
-    assert.equal(header, '_xsrf=fake-xsrf; d_c0=fake-device=|1234567890; z_c0=zhihu-secret=a=b');
+    assert.equal(header, 'd_c0=fake-device=|1234567890; z_c0=zhihu-secret=a=b');
     assert.equal(synced.providers.zhihu.lastResult, 'candidate_saved');
     assert.equal(synced.providers.zhihu.hash, await sha256Hex(header));
     assert.equal(JSON.stringify(fake.storage).includes('fake-device'), false);
@@ -474,13 +491,13 @@ test('旧 HTTPS 授权不能静默同步残缺知乎 Cookie，补齐权限后保
     const beforeRotation = fake.nativeMessages.at(-1).payload.providers.zhihu.cookieHeader;
     fake.chrome.cookies.getAll = (_details, callback) => callback([
       { ...fakeCookie('zhihu'), name: 'd_c0', value: 'fake-device=|1234567890', secure: false },
-      { ...fakeCookie('zhihu'), name: '_xsrf', value: 'fake-xsrf', secure: false },
+      { ...fakeCookie('zhihu'), name: '_xsrf', value: 'fake-xsrf-rotated', secure: false },
       { ...fakeCookie('zhihu'), name: '__zse_ck', value: 'fake-rotated-challenge' },
       fakeCookie('zhihu'),
     ]);
     const rotated = await sendMessage(fake.events.message, { type: 'sync-provider', provider: 'zhihu' });
     assert.equal(fake.nativeMessages.at(-1).payload.providers.zhihu.cookieHeader, beforeRotation);
-    assert.equal(rotated.providers.zhihu.hash, synced.providers.zhihu.hash, 'browser challenge rotation does not change the uploaded credentials');
+    assert.equal(rotated.providers.zhihu.hash, synced.providers.zhihu.hash, 'tracking and challenge rotation do not change uploaded credentials');
   } finally {
     globalThis.chrome = previousChrome;
   }
@@ -723,22 +740,85 @@ test('periodic checks skip the upload for a Cookie the server already confirmed'
     await flush();
 
     fake.events.startup.dispatch();
-    await waitFor(() => fake.nativeMessages.length === 3, 'start-up uploads every provider');
+    await waitFor(() => fake.nativeMessages.length === 1, 'start-up uploads every provider in one batch');
 
     // Same Cookie, confirmed moments ago: the periodic check does not touch SSH.
     fake.events.alarm.dispatch({ name: 'rsshub-cookie-sync:periodic' });
     await waitFor(() => fake.cookieReads.length >= 6, 'periodic check still reads the Cookie');
-    assert.equal(fake.nativeMessages.length, 3, 'periodic check must not upload an unchanged Cookie');
+    assert.equal(fake.nativeMessages.length, 1, 'periodic check must not upload an unchanged Cookie');
     const status = await sendMessage(fake.events.message, { type: 'get-status' });
     assert.equal(status.providers.zhihu.lastResult, 'unchanged');
 
-    // A manual sync always reaches the server.
+    // A manual sync always reaches the server (in one batch).
     await sendMessage(fake.events.message, { type: 'sync-now' });
-    assert.equal(fake.nativeMessages.length, 6);
+    assert.equal(fake.nativeMessages.length, 2);
 
     // Start-up always uploads again, even for the same Cookie.
     fake.events.startup.dispatch();
-    await waitFor(() => fake.nativeMessages.length === 9, 'start-up always uploads');
+    await waitFor(() => fake.nativeMessages.length === 3, 'start-up always uploads');
+  } finally {
+    globalThis.chrome = previousChrome;
+  }
+});
+
+test('start-sync runs non-blockingly in background, updates badge, and ignores non-core cookie changes', async () => {
+  const previousChrome = globalThis.chrome;
+  const fake = makeChrome({ syncStatus: 'promoted' });
+  let releaseNative;
+  fake.chrome.runtime.sendNativeMessage = (hostName, payload, callback) => {
+    fake.nativeMessages.push({ hostName, payload });
+    releaseNative = () => {
+      callback({
+        version: 1,
+        status: 'promoted',
+        providers: {
+          zhihu: { status: 'promoted', reason: 'direct_sync' },
+          weibo: { status: 'unchanged', reason: 'direct_sync' },
+          twitter: { status: 'unchanged', reason: 'direct_sync' },
+        },
+      });
+    };
+  };
+  globalThis.chrome = fake.chrome;
+  try {
+    await import(`../background.js?start-sync=${Date.now()}-${Math.random()}`);
+    await flush();
+
+    // Non-core tracking cookie change must not schedule a debounce alarm.
+    const alarmsBefore = fake.alarmCalls.length;
+    fake.events.cookieChanged.dispatch({
+      cookie: { ...fakeCookie('zhihu'), name: 'BEC', value: 'tracking' },
+      removed: false,
+    });
+    await flush();
+    assert.equal(fake.alarmCalls.length, alarmsBefore);
+
+    // start-sync returns immediately with started=true and inProgress=true before SSH completes.
+    const started = await sendMessage(fake.events.message, { type: 'start-sync' });
+    assert.equal(started.ok, true);
+    assert.equal(started.started, true);
+    assert.equal(started.activity.inProgress, true);
+    assert.ok(fake.badgeUpdates.some((entry) => entry.op === 'text' && entry.text === '…'));
+
+    await waitFor(() => typeof releaseNative === 'function', 'background sync should reach Native Host');
+    assert.equal(fake.nativeMessages.length, 1);
+    assert.deepEqual(Object.keys(fake.nativeMessages[0].payload.providers), ['zhihu', 'weibo', 'twitter']);
+
+    releaseNative();
+    await waitFor(
+      () => fake.storage.rsshubCookieSyncActivity?.inProgress === false,
+      'background sync should complete and clear inProgress',
+    );
+    const doneStatus = await sendMessage(fake.events.message, { type: 'get-status' });
+    assert.equal(doneStatus.providers.zhihu.lastResult, 'promoted');
+    assert.equal(doneStatus.providers.weibo.lastResult, 'unchanged');
+    assert.equal(doneStatus.activity.summary.allOk, true);
+    assert.ok(fake.badgeUpdates.some((entry) => entry.op === 'text' && entry.text === '✓'));
+    assert.ok(fake.alarmCalls.some((call) => call.operation === 'create' && call.name === 'rsshub-cookie-sync:clear-badge'));
+
+    fake.events.alarm.dispatch({ name: 'rsshub-cookie-sync:clear-badge' });
+    await flush();
+    assert.equal(fake.badgeUpdates.filter((entry) => entry.op === 'text').at(-1).text, '');
   } finally {
     globalThis.chrome = previousChrome;
   }

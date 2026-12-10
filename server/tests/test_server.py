@@ -99,9 +99,11 @@ class FakeDocker:
 class FakeNotifier:
     def __init__(self):
         self.events = []
+        self.levels = []
 
-    def send(self, title, body):
+    def send(self, title, body, *, level="active"):
         self.events.append((title, body))
+        self.levels.append(level)
         return True
 
 
@@ -713,7 +715,64 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(values["ZHIHU_COOKIES"], ZH_NEW)
         self.assertFalse((self.config.candidate_dir / "zhihu.cookie").exists())
         self.assertIn(("recreate",), self.docker.calls)
+        self.assertEqual(self.notifier.events, [])
+
+        # Opt-in notify_on_success sends a passive update notification.
+        self.service.config = RuntimeConfig(
+            sync_mode="verified",
+            compose_file=self.compose,
+            live_env=self.live,
+            candidate_dir=self.config.candidate_dir,
+            state_file=self.config.state_file,
+            lock_file=self.config.lock_file,
+            config_file=self.config.config_file,
+            provider_timeout=1,
+            health_timeout=1,
+            health_poll_seconds=0,
+            notify_on_success=True,
+        )
+        self.service._promote({"zhihu": "z_c0=new; foo=bar2"}, load_state(self.config.state_file), "opt_in")
         self.assertTrue(any("自动更新" in title for title, _ in self.notifier.events))
+        self.assertEqual(self.notifier.levels[-1], "passive")
+
+    def test_notifications_config_loading_and_validation(self):
+        cfg_data = {
+            "notifications": {
+                "notify_on_success": True,
+                "notify_on_recovery": True,
+                "repeat_cooldown_seconds": 86400,
+                "failure_threshold": 4,
+                "auth_failure_threshold": 2,
+                "quiet_hours": {
+                    "enabled": True,
+                    "start": "23:00",
+                    "end": "08:00",
+                    "timezone": "Asia/Shanghai",
+                },
+            }
+        }
+        atomic_write(self.config.config_file, json.dumps(cfg_data).encode("utf-8"))
+        loaded = RuntimeConfig.from_file(self.config.config_file)
+        loaded.validate()
+        self.assertTrue(loaded.notify_on_success)
+        self.assertTrue(loaded.notify_on_recovery)
+        self.assertEqual(loaded.effective_repeat_cooldown, 86400)
+        self.assertEqual(loaded.failure_threshold, 4)
+        self.assertEqual(loaded.auth_failure_threshold, 2)
+        self.assertTrue(loaded.quiet_hours_enabled)
+        self.assertEqual(loaded.quiet_hours_start, "23:00")
+        self.assertEqual(loaded.quiet_hours_end, "08:00")
+        self.assertEqual(loaded.quiet_hours_timezone, "Asia/Shanghai")
+
+        for bad_cfg in (
+            {"notifications": {"quiet_hours": {"start": "25:00"}}},
+            {"notifications": {"quiet_hours": {"timezone": "Invalid/NoSuchZone"}}},
+            {"notifications": {"failure_threshold": 0}},
+            {"notifications": {"notify_on_success": "yes"}},
+        ):
+            atomic_write(self.config.config_file, json.dumps(bad_cfg).encode("utf-8"))
+            with self.subTest(bad_cfg=bad_cfg), self.assertRaises(SyncError):
+                RuntimeConfig.from_file(self.config.config_file).validate()
 
     def test_monitor_promotes_weibo_after_two_auth_failures(self):
         # Keep Zhihu healthy so this exercises the Weibo threshold and does
@@ -920,10 +979,23 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(any("重新登录" in title for title, _ in self.notifier.events))
         event_count = len(self.notifier.events)
         self.service.monitor()
-        self.assertGreater(len(self.notifier.events), event_count)
-        self.assertTrue(any("恢复" in title for title, _ in self.notifier.events[event_count:]))
+        # Recovery is silent by default.
+        self.assertEqual(len(self.notifier.events), event_count)
 
     def test_monitor_notifies_when_rsshub_health_recovers(self):
+        self.service.config = RuntimeConfig(
+            sync_mode="verified",
+            compose_file=self.compose,
+            live_env=self.live,
+            candidate_dir=self.config.candidate_dir,
+            state_file=self.config.state_file,
+            lock_file=self.config.lock_file,
+            config_file=self.config.config_file,
+            provider_timeout=1,
+            health_timeout=1,
+            health_poll_seconds=0,
+            notify_on_recovery=True,
+        )
         state = load_state(self.config.state_file)
         state["compose"]["last_probe"] = "transient"
         state["compose"]["last_error"] = "rsshub_health_network_error"
@@ -935,6 +1007,51 @@ class ServerTests(unittest.TestCase):
         self.service.monitor()
 
         self.assertTrue(any("服务已恢复" in title for title, _ in self.notifier.events))
+
+    def test_wait_healthy_fast_returns_when_starting_and_http_health_ok(self):
+        calls = []
+
+        class StartingRunner:
+            def run(self, args, timeout, capture=False):
+                calls.append(list(args))
+                if "ps" in args:
+                    return type("Result", (), {"returncode": 0, "stdout": "a" * 12 + "\n", "stderr": ""})()
+                if "inspect" in args:
+                    return type("Result", (), {"returncode": 0, "stdout": "running|starting\n", "stderr": ""})()
+                return type("Result", (), {"returncode": 1, "stdout": "", "stderr": ""})()
+
+        docker = DockerCompose(self.config, runner=StartingRunner(), clock=self.clock)
+        self.assertTrue(docker.wait_healthy(health_probe=lambda: ProbeResult("ok", 200, "ok")))
+        # Single ps + single inspect, no sleep loop!
+        self.assertEqual(len(calls), 2)
+
+    def test_quiet_hours_downgrade_active_alerts_to_passive(self):
+        # 2026-12-09 23:30 Asia/Shanghai == 15:30 UTC
+        self.clock.value = 1796830200
+        self.service.config = RuntimeConfig(
+            sync_mode="verified",
+            compose_file=self.compose,
+            live_env=self.live,
+            candidate_dir=self.config.candidate_dir,
+            state_file=self.config.state_file,
+            lock_file=self.config.lock_file,
+            config_file=self.config.config_file,
+            provider_timeout=1,
+            health_timeout=1,
+            health_poll_seconds=0,
+            quiet_hours_enabled=True,
+            quiet_hours_start="23:00",
+            quiet_hours_end="08:00",
+            quiet_hours_timezone="Asia/Shanghai",
+        )
+        self.service.monitor()
+        self.service.monitor()
+        self.assertEqual(self.notifier.levels[-1], "passive")
+
+        # 10:00 Asia/Shanghai == 02:00 UTC next morning
+        self.clock.value = 1796868000
+        self.service._notify_send("title", "body", level="active")
+        self.assertEqual(self.notifier.levels[-1], "active")
 
     def test_post_provider_transient_does_not_rollback_other_update(self):
         self.service.prober = ScriptedProber(

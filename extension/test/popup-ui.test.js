@@ -14,12 +14,35 @@ test('popup renders independent retry controls and safely shows diagnostic entri
   const previous = { document: globalThis.document, chrome: globalThis.chrome };
   const ids = Object.fromEntries(['enabled', 'grant', 'refresh', 'sync', 'settings', 'notice', 'providers', 'diagnostics', 'diagnostic-output', 'diagnostic-notice', 'diagnostic-refresh', 'diagnostic-clear', 'diagnostic-export'].map((id) => [`#${id}`, new Element()]));
   const messages = [];
-  const response = { ok: true, enabled: true, permissions: { zhihu: true, weibo: true, twitter: true }, providers: { zhihu: { lastResult: 'retryable_error' }, weibo: { lastResult: 'unchanged' }, twitter: { lastResult: 'retryable_error', lastReason: 'twitter_csrf_missing' } } };
+  const storageListeners = [];
+  let response = { ok: true, enabled: true, permissions: { zhihu: true, weibo: true, twitter: true }, providers: { zhihu: { lastResult: 'retryable_error' }, weibo: { lastResult: 'unchanged' }, twitter: { lastResult: 'retryable_error', lastReason: 'twitter_csrf_missing' } }, activity: { inProgress: false, providers: [], startedAt: null, completedAt: null, summary: null } };
   globalThis.document = { querySelector: (id) => ids[id], createElement: () => new Element(), querySelectorAll: () => [] };
-  globalThis.chrome = { runtime: { lastError: null, sendMessage: (message, callback) => {
-    messages.push(message);
-    callback(message.type === 'get-diagnostics' ? { ok: true, entries: [{ time: 1000, provider: 'twitter', stage: 'complete', status: 'retryable_error', reason: 'twitter_csrf_missing', cookie: 'SECRET' }] } : response);
-  } } };
+  globalThis.chrome = {
+    runtime: {
+      lastError: null,
+      sendMessage: (message, callback) => {
+        messages.push(message);
+        if (message.type === 'get-diagnostics') {
+          callback({ ok: true, entries: [{ time: 1000, provider: 'twitter', stage: 'complete', status: 'retryable_error', reason: 'twitter_csrf_missing', cookie: 'SECRET' }] });
+          return;
+        }
+        if (message.type === 'start-sync') {
+          response = {
+            ...response,
+            activity: { inProgress: true, providers: message.provider ? [message.provider] : ['zhihu', 'weibo', 'twitter'], startedAt: 1000, completedAt: null, summary: null },
+          };
+          callback({ ok: true, started: true, ...response });
+          return;
+        }
+        callback(response);
+      },
+    },
+    storage: {
+      onChanged: {
+        addListener(fn) { storageListeners.push(fn); },
+      },
+    },
+  };
   try {
     await import(`../popup.js?ui=${Date.now()}`);
     await flush();
@@ -30,8 +53,20 @@ test('popup renders independent retry controls and safely shows diagnostic entri
     assert.equal(retry.textContent, '重试此站点');
     retry.events.click();
     await flush();
-    assert.deepEqual(messages.filter((m) => m.type.startsWith('sync')), [{ type: 'sync-provider', provider: 'twitter' }]);
-    assert.doesNotMatch(ids['#notice'].textContent, /同步完成|SSH|公钥/);
+    assert.deepEqual(messages.filter((m) => m.type === 'start-sync'), [{ type: 'start-sync', provider: 'twitter' }]);
+    assert.match(ids['#notice'].textContent, /后台.*关闭弹窗/);
+    assert.doesNotMatch(ids['#notice'].textContent, /SSH|公钥/);
+
+    // Simulate background completion event arriving while popup is open.
+    response = {
+      ...response,
+      providers: { ...response.providers, twitter: { lastResult: 'unchanged', lastReason: 'direct_sync' } },
+      activity: { inProgress: false, providers: ['twitter'], startedAt: 1000, completedAt: 3500, summary: { succeeded: 1, total: 1, allOk: true } },
+    };
+    storageListeners.forEach((fn) => fn({ rsshubCookieSyncActivity: { newValue: response.activity } }, 'local'));
+    await flush();
+    assert.match(ids['#notice'].textContent, /2\.5s/);
+
     ids['#diagnostics'].open = true;
     ids['#diagnostics'].events.toggle({ target: ids['#diagnostics'] });
     await flush();

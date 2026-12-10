@@ -278,15 +278,17 @@ export function validateCookieHeader(value, { allowEmpty = false } = {}) {
   return value;
 }
 
+export const ZHIHU_SYNC_COOKIE_NAMES = Object.freeze(['d_c0', 'z_c0']);
+export const WEIBO_SYNC_COOKIE_NAMES = Object.freeze(['ALF', 'SCF', 'SUB', 'SUBP', 'SSOLoginState']);
+
 /**
- * Keep Zhihu's login and device cookies together. RSSHub discards an isolated
- * z_c0 when d_c0 is missing. Let RSSHub generate its own __zse_ck for this
- * session and user-agent instead of pinning the browser's challenge token.
- * Other applicable cookies and their values are preserved unchanged.
+ * Keep only Zhihu's device and login cookies (d_c0 + z_c0) so transient
+ * tracking/challenge cookies do not trigger unnecessary uploads and restarts.
  */
 export function prepareZhihuSyncHeader(header) {
   validateCookieHeader(header);
-  const pairs = header.split(';').map((pair) => pair.trim());
+  const pairs = header.split(';').map((pair) => pair.trim()).filter(Boolean);
+  const byName = new Map();
   for (const [name, reason] of [
     ['d_c0', 'zhihu_missing_dc0'],
     ['z_c0', 'zhihu_missing_zc0'],
@@ -298,10 +300,51 @@ export function prepareZhihuSyncHeader(header) {
       return { error: reason };
     }
     if (values.size > 1) return { error: 'zhihu_ambiguous_session' };
+    byName.set(name, [...values][0]);
   }
-  return { header: pairs
-    .filter((pair) => pair.slice(0, pair.indexOf('=')).trim() !== '__zse_ck')
-    .join('; ') };
+  return {
+    header: ZHIHU_SYNC_COOKIE_NAMES.map((name) => `${name}=${byName.get(name)}`).join('; '),
+  };
+}
+
+/**
+ * Keep only Weibo's core session cookies so volatile tracking cookies
+ * (e.g. XSRF-TOKEN, M_WEIBOCN_PARAMS) do not trigger false changes.
+ */
+export function prepareWeiboSyncHeader(header) {
+  validateCookieHeader(header);
+  const pairs = header.split(';').map((pair) => pair.trim()).filter(Boolean);
+  const allowSet = new Set(WEIBO_SYNC_COOKIE_NAMES);
+  const seen = new Set();
+  const kept = [];
+  for (const pair of pairs) {
+    const eq = pair.indexOf('=');
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    if (!allowSet.has(name) || seen.has(pair)) continue;
+    seen.add(pair);
+    kept.push(pair);
+  }
+  if (kept.length === 0) {
+    return { error: 'missing_cookie' };
+  }
+  return { header: kept.join('; ') };
+}
+
+export function isSyncRelevantCookieChange(provider, cookie) {
+  if (!cookieAppliesToTarget(provider, cookie)) {
+    return false;
+  }
+  if (provider === 'zhihu') {
+    return ZHIHU_SYNC_COOKIE_NAMES.includes(cookie.name);
+  }
+  if (provider === 'weibo') {
+    return WEIBO_SYNC_COOKIE_NAMES.includes(cookie.name);
+  }
+  if (provider === 'twitter') {
+    return cookie.name === 'auth_token';
+  }
+  return true;
 }
 
 export async function sha256Hex(value, subtle = globalThis.crypto?.subtle) {

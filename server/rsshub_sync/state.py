@@ -34,7 +34,10 @@ def _default_provider_state() -> Dict[str, Any]:
 
 
 def _safe_error_code(value: Any) -> Optional[str]:
-    if isinstance(value, str) and re.fullmatch(r"route_(http_[0-9]{3}|network_error|invalid_feed|too_large|ok)", value):
+    if isinstance(value, str) and re.fullmatch(
+        r"route_(http_[0-9]{3}|network_error|invalid_feed|too_large|ok|cookie_expired|check_failed)",
+        value,
+    ):
         return value
     if value in ALLOWED_ERROR_CODES:
         return value
@@ -62,6 +65,7 @@ def default_state() -> Dict[str, Any]:
             "last_error": None,
         },
         "notifications": {},
+        "active_alerts": {},
         "transaction": None,
     }
 
@@ -84,6 +88,15 @@ def _merge_state(value: Any) -> Dict[str, Any]:
             str(k): int(v)
             for k, v in value["notifications"].items()
             if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+    if isinstance(value.get("active_alerts"), dict):
+        state["active_alerts"] = {
+            k: v
+            for k, v in value["active_alerts"].items()
+            if isinstance(k, str)
+            and re.fullmatch(r"[A-Za-z0-9:_-]{1,64}", k)
+            and isinstance(v, str)
+            and re.fullmatch(r"[A-Za-z0-9:._-]{1,64}", v)
         }
     compose = value.get("compose")
     if isinstance(compose, dict):

@@ -181,7 +181,16 @@ class TwitterServiceTests(unittest.TestCase):
             'twitter': {'cookieHeader': 'auth_token=third-token'},
             'weibo': {'cookieHeader': 'SUB=synthetic-weibo'},
         }})
-        self.assertEqual(result, {'status': 'promoted'})
+        self.assertEqual(
+            result,
+            {
+                'status': 'promoted',
+                'providers': {
+                    'twitter': {'status': 'rejected_invalid'},
+                    'weibo': {'status': 'promoted'},
+                },
+            },
+        )
         values = sync.parse_env(self.live.read_bytes())
         self.assertEqual(values['TWITTER_AUTH_TOKEN'], TOKEN + ',' + NEW)
         self.assertEqual(values['WEIBO_COOKIES'], 'SUB=synthetic-weibo')

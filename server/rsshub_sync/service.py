@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import xml.etree.ElementTree as ET
 import json
 import os
@@ -11,12 +12,20 @@ from typing import Any, Dict, Mapping, MutableMapping, Optional, Tuple
 from .clock import Clock
 from .compose_text import _validate_migrated_compose_text
 from .config import RuntimeConfig, _managed_env_reference
-from .constants import ALLOWED_BOOTSTRAP_STATES, COOKIE_KEYS, MAX_COOKIE_BYTES, MAX_FEED_BYTES, MAX_INPUT_BYTES, PROVIDERS
+from .constants import (
+    ALLOWED_BOOTSTRAP_STATES,
+    COOKIE_KEYS,
+    MAX_COOKIE_BYTES,
+    MAX_FEED_BYTES,
+    MAX_HTTP_BODY_BYTES,
+    MAX_INPUT_BYTES,
+    PROVIDERS,
+)
 from .docker import CommandRunner, DockerCompose
 from .envfile import parse_env, read_env_file, render_env
 from .errors import InvalidInput, ProbeError, SyncError, TransactionError
 from .fsutil import atomic_write, ensure_directory, file_lock, read_limited, secure_copy, secure_remove
-from .notify import BarkNotifier, _append_query
+from .notify import BarkNotifier, _append_query, is_quiet_hours
 from .probes import ProbeResult, ProviderProber
 from .state import _safe_error_code, load_state, save_state
 from .transport import HTTPTransport
@@ -110,13 +119,46 @@ class SyncService:
         bootstrap["status"] = status
         return status
 
-    def _safe_notification(self, state: MutableMapping[str, Any], event: str, title: str, body: str) -> bool:
+    def _wait_docker_healthy(self) -> bool:
+        fn = self.docker.wait_healthy
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "health_probe" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return bool(fn(health_probe=self._health_probe))
+        return bool(fn())
+
+    def _notify_send(self, title: str, body: str, *, level: str = "active") -> bool:
+        if not self.notifier:
+            return False
+        effective_level = "passive" if level == "passive" or is_quiet_hours(self.config, self.clock.now()) else level
+        fn = self.notifier.send
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "level" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return bool(fn(title, body, level=effective_level))
+        return bool(fn(title, body))
+
+    def _safe_notification(
+        self,
+        state: MutableMapping[str, Any],
+        event: str,
+        title: str,
+        body: str,
+        *,
+        level: str = "active",
+        cooldown: Optional[int] = None,
+    ) -> bool:
         notifications = state.setdefault("notifications", {})
         last = notifications.get(event)
         current = self.clock.now()
-        if isinstance(last, (int, float)) and current - int(last) < self.config.notification_cooldown:
+        effective_cooldown = self.config.effective_repeat_cooldown if cooldown is None else cooldown
+        if isinstance(last, (int, float)) and current - int(last) < effective_cooldown:
             return False
-        sent = self.notifier.send(title, body) if self.notifier else False
+        sent = self._notify_send(title, body, level=level)
         # Record attempted event to de-duplicate even when Bark is temporarily
         # unavailable; a later recovery event communicates the useful state.
         notifications[event] = current
@@ -214,7 +256,7 @@ class SyncService:
         # backup is safe even if the process was killed during preparation.
         secure_copy(self.prev_env, self.config.live_env, mode=0o600)
         if phase in ("config_validated", "recreated", "healthy", "rolling_back", "rollback_failed"):
-            if not self.docker.config_quiet() or not self.docker.recreate() or not self.docker.wait_healthy():
+            if not self.docker.config_quiet() or not self.docker.recreate() or not self._wait_docker_healthy():
                 raise TransactionError("transaction recovery recreate failed")
             health = self._health_probe()
             if not health.ok:
@@ -258,7 +300,7 @@ class SyncService:
                 raise TransactionError("rsshub recreate failed")
             backup["phase"] = "recreated"
             self._save_transaction(backup)
-            if not self.docker.wait_healthy():
+            if not self._wait_docker_healthy():
                 raise TransactionError("rsshub container is not healthy")
             backup["phase"] = "healthy"
             self._save_transaction(backup)
@@ -302,13 +344,25 @@ class SyncService:
                     item["last_error"] = None
                 if self.config.sync_mode == "direct":
                     self._mark_direct(item)
-                self._safe_notification(
-                    state,
-                    "promoted:" + provider,
-                    "RSSHub Cookie 已自动更新",
-                    (provider + " 凭证已直接同步，RSSHub 健康检查通过；未验证上游登录态。")
-                    if self.config.sync_mode == "direct" else provider + " 登录态已验证并完成切换。",
-                )
+                item["route_probe"] = "unknown"
+                item["route_probe_at"] = None
+                item["route_failures"] = 0
+                item["route_error"] = None
+                active_alerts = state.setdefault("active_alerts", {})
+                active_alerts.pop("route_auth:" + provider, None)
+                active_alerts.pop("route_failed:" + provider, None)
+                notifications = state.setdefault("notifications", {})
+                notifications.pop("route_auth:" + provider, None)
+                notifications.pop("route_failed:" + provider, None)
+                if self.config.notify_on_success:
+                    self._safe_notification(
+                        state,
+                        "promoted:" + provider,
+                        "RSSHub Cookie 已自动更新",
+                        (provider + " 凭证已直接同步，RSSHub 健康检查通过；未验证上游登录态。")
+                        if self.config.sync_mode == "direct" else provider + " 登录态已验证并完成切换。",
+                        level="passive",
+                    )
             state["compose"]["last_recreate_at"] = self.clock.now()
             state["compose"]["last_probe"] = "ok"
             state["compose"]["last_probe_at"] = self.clock.now()
@@ -327,7 +381,7 @@ class SyncService:
                 backup["phase"] = "rolling_back"
                 self._save_transaction(backup)
                 secure_copy(self.prev_env, self.config.live_env, mode=0o600)
-                if not self.docker.config_quiet() or not self.docker.recreate() or not self.docker.wait_healthy():
+                if not self.docker.config_quiet() or not self.docker.recreate() or not self._wait_docker_healthy():
                     raise TransactionError("rollback recreate failed")
                 health = self._health_probe()
                 if not health.ok:
@@ -480,12 +534,23 @@ class SyncService:
             # vocabulary rather than an unbounded per-provider response.
             for status in ("promoted", "candidate_saved", "unchanged", "rejected_invalid", "retryable_error"):
                 if status in results.values():
-                    response = {"status": status}
+                    response: Dict[str, Any] = {"status": status}
                     if payload.get("diagnostics") and status in ("retryable_error", "rejected_invalid"):
                         failed = next(p for p, value in results.items() if value == status)
                         response["reason"] = reasons.get(failed, "candidate_invalid" if status == "rejected_invalid" else "server_error")
                     if payload.get("diagnostics") and self.config.sync_mode == "direct" and status in ("promoted", "unchanged"):
                         response["reason"] = "direct_sync"
+                    if len(providers) > 1:
+                        per_provider: Dict[str, Dict[str, str]] = {}
+                        for p, p_status in results.items():
+                            entry: Dict[str, str] = {"status": p_status}
+                            if payload.get("diagnostics"):
+                                if p in reasons:
+                                    entry["reason"] = reasons[p]
+                                elif self.config.sync_mode == "direct" and p_status in ("promoted", "unchanged"):
+                                    entry["reason"] = "direct_sync"
+                            per_provider[p] = entry
+                        response["providers"] = per_provider
                     return response
             return {"status": "retryable_error"}
 
@@ -495,70 +560,215 @@ class SyncService:
         full = not isinstance(last_full, (int, float)) or current - int(last_full) >= self.config.moments_interval
         return self.prober.probe(provider, cookie, full=full), full
 
-    def _monitor_route(self, state: Dict[str, Any], provider: str) -> None:
-        item = state["providers"][provider]
+    def _probe_route(self, provider: str, cookie: str) -> Tuple[str, Optional[str]]:
         route = self.config.rsshub_routes[provider]
         url = _append_query(self.config.rsshub_base_url.rstrip("/") + route, self.config.rsshub_access_key)
-        error = None
+        is_check_cookie = route == "/api/" + provider + "/check-cookie"
+        max_bytes = MAX_HTTP_BODY_BYTES if is_check_cookie else MAX_FEED_BYTES
         try:
-            response = self.transport.request(url, timeout=self.config.provider_timeout,
-                                              max_body_bytes=MAX_FEED_BYTES)
-            if response.status != 200:
-                error = "route_http_" + str(response.status)
-            elif len(response.body) > MAX_FEED_BYTES:
-                error = "route_too_large"
-            else:
-                # Reject declarations, including UTF-16/32 encodings, before parsing.
-                scan = response.body.replace(b"\x00", b"").upper()
-                if b"<!DOCTYPE" in scan or b"<!ENTITY" in scan:
-                    error = "route_invalid_feed"
-                else:
-                    root = ET.fromstring(response.body)
-                    if not ((root.tag == "rss" and root.find("channel") is not None)
-                            or root.tag == "{http://www.w3.org/2005/Atom}feed"):
-                        error = "route_invalid_feed"
-        except (ET.ParseError, ValueError, LookupError):
-            error = "route_invalid_feed"
+            response = self.transport.request(url, timeout=self.config.provider_timeout, max_body_bytes=max_bytes)
         except (ProbeError, OSError, TimeoutError):
-            error = "route_network_error"
-        previous_failures = item["route_failures"]
+            return "transient", "route_network_error"
+
+        if is_check_cookie:
+            if response.status != 200:
+                return "transient", "route_http_" + str(response.status)
+            try:
+                payload = json.loads(response.body.decode("utf-8", "strict"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return "transient", "route_invalid_feed"
+            if isinstance(payload, dict) and type(payload.get("code")) is int and payload.get("code") == 0:
+                return "ok", None
+            if provider == "zhihu":
+                check = self.prober.probe_zhihu(cookie, full=False)
+                if getattr(check, "kind", None) == "auth_failed":
+                    return "auth_expired", "zhihu_cookie_expired"
+            elif provider == "weibo":
+                check = self.prober.probe_weibo(cookie)
+                if getattr(check, "kind", None) == "auth_failed":
+                    return "auth_expired", "weibo_cookie_expired"
+            return "transient", "route_check_failed"
+
+        if response.status != 200:
+            if provider == "weibo" and response.status == 503:
+                if b"Cookies expired" in response.body or b"WEIBO_COOKIES" in response.body:
+                    return "auth_expired", "weibo_cookie_expired"
+                if cookie:
+                    check = self.prober.probe_weibo(cookie)
+                    if getattr(check, "kind", None) == "auth_failed":
+                        return "auth_expired", "weibo_cookie_expired"
+            return "transient", "route_http_" + str(response.status)
+
+        if len(response.body) > MAX_FEED_BYTES:
+            return "transient", "route_too_large"
+        # Reject declarations, including UTF-16/32 encodings, before parsing.
+        scan = response.body.replace(b"\x00", b"").upper()
+        if b"<!DOCTYPE" in scan or b"<!ENTITY" in scan:
+            return "transient", "route_invalid_feed"
+        try:
+            root = ET.fromstring(response.body)
+            if not ((root.tag == "rss" and root.find("channel") is not None)
+                    or root.tag == "{http://www.w3.org/2005/Atom}feed"):
+                return "transient", "route_invalid_feed"
+        except (ET.ParseError, ValueError, LookupError):
+            return "transient", "route_invalid_feed"
+        return "ok", None
+
+    @staticmethod
+    def _relogin_hint(provider: str) -> str:
+        if provider == "zhihu":
+            return "zhihu Cookie 已过期，请在 Edge 中打开 zhihu.com 重新登录，扩展会自动同步。"
+        if provider == "weibo":
+            return "weibo Cookie 已过期，请在 Edge 中打开 m.weibo.cn 重新登录，扩展会自动同步。"
+        return provider + " 凭证已过期，请在 Edge 中重新登录，扩展会自动同步。"
+
+    def _apply_route_result(
+        self,
+        state: Dict[str, Any],
+        provider: str,
+        kind: str,
+        error: Optional[str],
+    ) -> None:
+        item = state["providers"][provider]
+        active_alerts = state.setdefault("active_alerts", {})
+        previous_failures = int(item.get("route_failures") or 0)
         item["route_probe_at"] = self.clock.now()
-        item["route_probe"] = "transient" if error else "ok"
-        item["route_error"] = error
-        item["route_failures"] = previous_failures + 1 if error else 0
-        if error and item["route_failures"] >= 2:
-            self._safe_notification(state, "route_failed:" + provider, "RSSHub 订阅路由异常",
-                                    provider + " 订阅路由连续检查失败（" + error + "），请检查抓取情况；凭证保持不变。")
-        elif not error and previous_failures >= 2:
-            self._safe_notification(state, "route_recovered:" + provider, "RSSHub 订阅路由已恢复",
-                                    provider + " 已恢复返回有效订阅；结果可能来自 RSSHub 缓存。")
+        item["route_probe"] = "ok" if kind == "ok" else ("auth_failed" if kind == "auth_expired" else "transient")
+        item["route_error"] = None if kind == "ok" else error
+        item["route_failures"] = 0 if kind == "ok" else previous_failures + 1
+
+        if kind == "ok":
+            had_alert = (
+                (active_alerts.pop("route_auth:" + provider, None) is not None)
+                or (active_alerts.pop("route_failed:" + provider, None) is not None)
+            )
+            if had_alert and previous_failures >= 1 and self.config.notify_on_recovery:
+                self._safe_notification(
+                    state,
+                    "route_recovered:" + provider,
+                    "RSSHub 订阅路由已恢复",
+                    provider + " 已恢复返回有效订阅；结果可能来自 RSSHub 缓存。",
+                    level="passive",
+                )
+            return
+
+        if kind == "auth_expired":
+            active_alerts.pop("route_failed:" + provider, None)
+            if item["route_failures"] >= self.config.auth_failure_threshold:
+                sent = self._safe_notification(
+                    state,
+                    "route_auth:" + provider,
+                    "RSSHub 登录态已过期，需要重新登录",
+                    self._relogin_hint(provider),
+                    level="active",
+                )
+                if sent:
+                    active_alerts["route_auth:" + provider] = item.get("live_hash") or "expired"
+            return
+
+        if "route_auth:" + provider in active_alerts:
+            return
+        if item["route_failures"] >= self.config.failure_threshold:
+            sent = self._safe_notification(
+                state,
+                "route_failed:" + provider,
+                "RSSHub 订阅路由异常",
+                provider + " 订阅路由连续检查失败（" + str(error) + "），请检查抓取情况；凭证保持不变。",
+                level="passive",
+            )
+            if sent:
+                active_alerts["route_failed:" + provider] = str(error)
+
+    def _monitor_route(self, state: Dict[str, Any], provider: str, cookie: str = "") -> None:
+        kind, error = self._probe_route(provider, cookie)
+        self._apply_route_result(state, provider, kind, error)
 
     def monitor(self) -> Dict[str, Any]:
+        # Phase 1: short lock to recover interrupted transactions and read consistent snapshots.
+        with file_lock(self.config.lock_file):
+            self._prepare_storage()
+            self.recover_transaction()
+            snapshot_state = load_state(self.config.state_file)
+            _, snapshot_live = self._read_live()
+            snapshot_hashes: Dict[str, Optional[str]] = {}
+            snapshot_candidates: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+            for provider in PROVIDERS:
+                cookie = snapshot_live.get(COOKIE_KEYS[provider], "")
+                snapshot_hashes[provider] = sha256_prefix(cookie) if cookie else None
+                if self.config.sync_mode != "direct":
+                    candidate = self._read_candidate(provider)
+                    snapshot_candidates[provider] = (
+                        candidate,
+                        sha256_prefix(candidate) if candidate else None,
+                    )
+
+        # Phase 2: perform all HTTP/route/upstream probes without holding the lock
+        # so manual or automatic apply() never blocks behind slow probes.
+        health = self._health_probe()
+        route_outcomes: Dict[str, Tuple[str, Optional[str]]] = {}
+        verified_outcomes: Dict[str, Dict[str, Any]] = {}
+
+        for provider in PROVIDERS:
+            cookie = snapshot_live.get(COOKIE_KEYS[provider], "")
+            if self.config.sync_mode == "direct":
+                if cookie and provider in self.config.rsshub_routes and health.ok:
+                    route_outcomes[provider] = self._probe_route(provider, cookie)
+                continue
+
+            if provider == "twitter" and (not cookie or "," in cookie):
+                continue
+            item_snap = snapshot_state["providers"][provider]
+            if not cookie:
+                result = ProbeResult("auth_failed", None, "live_cookie_missing")
+                full = False
+            else:
+                result, full = self._maybe_full_probe(provider, cookie, item_snap)
+            candidate_result = None
+            candidate_val, _ = snapshot_candidates[provider]
+            if (
+                result.kind == "auth_failed"
+                and int(item_snap.get("auth_failures") or 0) + 1 >= self.config.auth_failure_threshold
+                and candidate_val
+                and item_snap.get("candidate_validation") == "ok"
+            ):
+                candidate_result = self.prober.probe(provider, candidate_val, full=True)
+            verified_outcomes[provider] = {
+                "result": result,
+                "full": full,
+                "candidate_result": candidate_result,
+            }
+
+        # Phase 3: short lock to reconcile and persist outcomes (and promote if needed).
         with file_lock(self.config.lock_file):
             self._prepare_storage()
             self.recover_transaction()
             state = load_state(self.config.state_file)
             previous_health_kind = state["compose"].get("last_probe")
-            health = self._health_probe()
             state["compose"]["last_probe"] = health.kind
             state["compose"]["last_probe_at"] = self.clock.now()
+            active_alerts = state.setdefault("active_alerts", {})
             if health.ok:
                 state["compose"]["last_error"] = None
-                if previous_health_kind in ("auth_failed", "transient"):
+                active_alerts.pop("rsshub_unhealthy", None)
+                if previous_health_kind in ("auth_failed", "transient") and self.config.notify_on_recovery:
                     self._safe_notification(
                         state,
                         "recovered:rsshub",
                         "RSSHub 服务已恢复",
                         "RSSHub 本机健康检查已恢复正常。",
+                        level="passive",
                     )
             else:
                 state["compose"]["last_error"] = health.reason
-                self._safe_notification(
+                sent = self._safe_notification(
                     state,
                     "rsshub_unhealthy",
                     "RSSHub 健康检查失败",
                     "RSSHub 进程或本机健康端点不可用，请检查服务状态。",
+                    level="active",
                 )
+                if sent:
+                    active_alerts["rsshub_unhealthy"] = "active"
 
             _, live_values = self._read_live()
             self._set_bootstrap_status(state, live_values)
@@ -566,13 +776,18 @@ class SyncService:
             for provider in PROVIDERS:
                 item = state["providers"][provider]
                 cookie = live_values.get(COOKIE_KEYS[provider], "")
+                current_hash = sha256_prefix(cookie) if cookie else None
+                if current_hash != snapshot_hashes[provider]:
+                    # Concurrent apply() updated this provider during unlocked probing; keep its fresh state.
+                    continue
                 if self.config.sync_mode == "direct":
                     self._mark_direct(item)
-                    item["live_hash"] = sha256_prefix(cookie) if cookie else None
+                    item["live_hash"] = current_hash
                     if provider == "twitter" and "," in cookie:
                         item["last_error"] = "twitter_token_pool_unsupported"
-                    if cookie and provider in self.config.rsshub_routes and health.ok:
-                        self._monitor_route(state, provider)
+                    if provider in route_outcomes:
+                        kind, error = route_outcomes[provider]
+                        self._apply_route_result(state, provider, kind, error)
                     elif not cookie or provider not in self.config.rsshub_routes:
                         item.update(route_probe="unknown", route_probe_at=None, route_failures=0, route_error=None)
                     continue
@@ -582,71 +797,81 @@ class SyncService:
                     item["auth_failures"] = 0
                     item["transient_failures"] = 0
                     continue
-                if not cookie:
-                    result = ProbeResult("auth_failed", None, "live_cookie_missing")
-                    full = False
-                else:
-                    result, full = self._maybe_full_probe(provider, cookie, item)
+                outcome = verified_outcomes.get(provider)
+                if outcome is None:
+                    continue
+                result = outcome["result"]
+                full = outcome["full"]
                 previous_failures = int(item.get("auth_failures") or 0)
                 previous_transient = int(item.get("transient_failures") or 0)
                 previous_kind = item.get("last_probe")
                 self._set_probe_state(state, provider, result, full=full)
-                item["live_hash"] = sha256_prefix(cookie) if cookie else None
+                item["live_hash"] = current_hash
 
                 if result.kind == "ok":
-                    if previous_kind in ("auth_failed", "transient") and (previous_failures or previous_transient):
+                    active_alerts.pop("auth_no_candidate:" + provider, None)
+                    active_alerts.pop("transient:" + provider, None)
+                    if (
+                        self.config.notify_on_recovery
+                        and previous_kind in ("auth_failed", "transient")
+                        and (previous_failures or previous_transient)
+                    ):
                         self._safe_notification(
                             state,
                             "recovered:" + provider,
                             "RSSHub 上游已恢复",
                             provider + " 登录态探针已恢复正常。",
+                            level="passive",
                         )
                     continue
-                if result.kind == "auth_failed" and int(item.get("auth_failures") or 0) >= 2:
+                if result.kind == "auth_failed" and int(item.get("auth_failures") or 0) >= self.config.auth_failure_threshold:
                     candidate = self._read_candidate(provider)
-                    # A candidate whose secure cleanup previously failed is
-                    # deliberately quarantined in metadata.  Do not promote
-                    # it during a later outage: the live-equivalent upload
-                    # must first retry and complete candidate removal.
-                    if candidate and item.get("candidate_validation") == "ok":
-                        candidate_result = self.prober.probe(provider, candidate, full=True)
+                    candidate_hash = sha256_prefix(candidate) if candidate else None
+                    snap_candidate, snap_candidate_hash = snapshot_candidates[provider]
+                    if candidate and item.get("candidate_validation") == "ok" and candidate_hash == snap_candidate_hash:
+                        candidate_result = outcome["candidate_result"]
+                        if candidate_result is None:
+                            candidate_result = self.prober.probe(provider, candidate, full=True)
                         if candidate_result.ok:
                             to_promote[provider] = candidate
                         elif candidate_result.kind == "auth_failed":
                             item["candidate_validation"] = "rejected_invalid"
-                            self._safe_notification(
+                            sent = self._safe_notification(
                                 state,
                                 "auth_no_candidate:" + provider,
                                 "RSSHub 登录态失效，需要重新登录",
                                 provider + " 当前 Cookie 与候选 Cookie 均不可用，请在 Edge 重新登录。",
+                                level="active",
                             )
+                            if sent:
+                                active_alerts["auth_no_candidate:" + provider] = "expired"
                         else:
-                            # A temporary failure does not contradict the last
-                            # successful validation.  Keep the candidate in
-                            # the retry queue so the next monitor cycle can
-                            # promote it after the upstream recovers.
                             pass
-                    else:
-                        self._safe_notification(
+                    elif not candidate:
+                        sent = self._safe_notification(
                             state,
                             "auth_no_candidate:" + provider,
                             "RSSHub 登录态失效，需要重新登录",
                             provider + " 没有可用候选 Cookie，请在 Edge 重新登录。",
+                            level="active",
                         )
-                elif result.kind == "transient" and int(item.get("transient_failures") or 0) >= 4:
-                    self._safe_notification(
+                        if sent:
+                            active_alerts["auth_no_candidate:" + provider] = "expired"
+                elif result.kind == "transient" and int(item.get("transient_failures") or 0) >= self.config.failure_threshold:
+                    sent = self._safe_notification(
                         state,
                         "transient:" + provider,
                         "RSSHub 上游连接持续异常",
                         provider + " 连续多次探针失败，暂不更换 Cookie。",
+                        level="passive",
                     )
+                    if sent:
+                        active_alerts["transient:" + provider] = "transient"
 
             if to_promote:
                 try:
                     self._promote(to_promote, state, reason="monitor_auth_failure")
                 except TransactionError:
-                    # _promote records a safe notification and leaves the
-                    # candidate intact for the next monitor cycle.
                     pass
             state["updated_at"] = self.clock.now()
             save_state(self.config.state_file, state)
@@ -682,7 +907,7 @@ class SyncService:
             missing = [provider for provider, cookie in cookies.items() if not cookie]
             if not self.docker.config_quiet():
                 raise SyncError("compose config validation failed")
-            if not self.docker.recreate() or not self.docker.wait_healthy():
+            if not self.docker.recreate() or not self._wait_docker_healthy():
                 raise SyncError("rsshub bootstrap recreate failed")
             health = self._health_probe()
             if not health.ok:

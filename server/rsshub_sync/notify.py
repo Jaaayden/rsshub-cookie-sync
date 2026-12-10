@@ -3,12 +3,56 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import RuntimeConfig
 from .errors import ProbeError
 from .transport import HTTPTransport
+
+
+ALLOWED_BARK_LEVELS = frozenset(("active", "timeSensitive", "passive"))
+
+
+def _resolve_timezone(name: str):
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        if name == "Asia/Shanghai":
+            return timezone(timedelta(hours=8))
+        return None
+
+
+def _parse_hhmm(value: str) -> Optional[int]:
+    if not isinstance(value, str) or len(value) != 5 or value[2] != ":":
+        return None
+    try:
+        hour = int(value[:2])
+        minute = int(value[3:])
+    except ValueError:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
+def is_quiet_hours(config: RuntimeConfig, now_ts: int) -> bool:
+    if not getattr(config, "quiet_hours_enabled", False):
+        return False
+    start = _parse_hhmm(getattr(config, "quiet_hours_start", ""))
+    end = _parse_hhmm(getattr(config, "quiet_hours_end", ""))
+    if start is None or end is None or start == end:
+        return False
+    tz = _resolve_timezone(getattr(config, "quiet_hours_timezone", "Asia/Shanghai"))
+    if tz is None:
+        return False
+    local = datetime.fromtimestamp(int(now_ts), tz=tz)
+    current = local.hour * 60 + local.minute
+    if start < end:
+        return start <= current < end
+    return current >= start or current < end
 
 
 class BarkNotifier:
@@ -42,16 +86,17 @@ class BarkNotifier:
         endpoint, key = self._endpoint_and_key()
         return bool(endpoint and key)
 
-    def send(self, title: str, body: str) -> bool:
+    def send(self, title: str, body: str, *, level: str = "active") -> bool:
         endpoint, key = self._endpoint_and_key()
         if not endpoint or not key:
             return False
+        safe_level = level if level in ALLOWED_BARK_LEVELS else "active"
         payload = json.dumps(
             {
                 "device_key": key,
                 "title": title[:120],
                 "body": body[:1000],
-                "level": "active",
+                "level": safe_level,
                 "group": "rsshub-cookie-sync",
             },
             ensure_ascii=False,

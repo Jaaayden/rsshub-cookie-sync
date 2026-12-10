@@ -514,14 +514,28 @@ def encode_frame(payload: bytes) -> bytes:
     return struct.pack("<I", len(payload)) + payload
 
 
-def write_status(stream: BinaryIO, status: str, diagnostic: Optional[Dict[str, str]] = None) -> None:
+def write_status(stream: BinaryIO, status: str, diagnostic: Optional[Dict[str, Any]] = None) -> None:
     """Write the intentionally minimal response understood by the extension."""
 
     if status not in ALLOWED_REMOTE_STATUSES:
         status = "retryable_error"
-    response = {"status": status}
-    if diagnostic and safe_diagnostic_reason(diagnostic.get("reason")):
-        response["reason"] = diagnostic["reason"]
+    response: Dict[str, Any] = {"status": status}
+    if diagnostic:
+        if safe_diagnostic_reason(diagnostic.get("reason")):
+            response["reason"] = diagnostic["reason"]
+        raw_providers = diagnostic.get("providers")
+        if isinstance(raw_providers, dict) and raw_providers:
+            safe_providers: Dict[str, Dict[str, str]] = {}
+            for provider, details in raw_providers.items():
+                if provider in ALLOWED_PROVIDERS and isinstance(details, dict):
+                    p_status = details.get("status")
+                    if isinstance(p_status, str) and p_status in ALLOWED_REMOTE_STATUSES:
+                        entry: Dict[str, str] = {"status": p_status}
+                        if safe_diagnostic_reason(details.get("reason")):
+                            entry["reason"] = details["reason"]
+                        safe_providers[provider] = entry
+            if safe_providers:
+                response["providers"] = safe_providers
     payload = json.dumps(response, separators=(",", ":")).encode("ascii")
     stream.write(encode_frame(payload))
     flush = getattr(stream, "flush", None)
@@ -633,8 +647,8 @@ def safe_diagnostic_reason(value: Any) -> bool:
     return isinstance(value, str) and (value in DIAGNOSTIC_REASONS or re.fullmatch(r"http_[1-5][0-9]{2}", value) is not None)
 
 
-def parse_remote_status(output: bytes, diagnostic: Optional[Dict[str, str]] = None) -> Optional[str]:
-    """Extract only an allow-listed status from the forced command output."""
+def parse_remote_status(output: bytes, diagnostic: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Extract only an allow-listed status (and bounded diagnostics/providers) from the forced command output."""
 
     if not isinstance(output, bytes) or not output or len(output) > 64 * 1024:
         return None
@@ -646,16 +660,41 @@ def parse_remote_status(output: bytes, diagnostic: Optional[Dict[str, str]] = No
         )
     except (UnicodeError, json.JSONDecodeError, ProtocolError, RecursionError):
         return None
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or "status" not in value:
         return None
-    if set(value) != {"status"} and not (diagnostic is not None and set(value) == {"status", "reason"}):
+    allowed_keys = {"status", "providers"}
+    if diagnostic is not None:
+        allowed_keys.add("reason")
+    if not set(value).issubset(allowed_keys):
         return None
+    status = value.get("status")
+    if not isinstance(status, str) or status not in ALLOWED_REMOTE_STATUSES:
+        return None
+    if "providers" in value:
+        raw_providers = value.get("providers")
+        if not isinstance(raw_providers, dict) or not raw_providers:
+            return None
+        parsed_providers: Dict[str, Dict[str, str]] = {}
+        for provider, details in raw_providers.items():
+            if provider not in ALLOWED_PROVIDERS or not isinstance(details, dict):
+                return None
+            detail_keys = {"status"}
+            if diagnostic is not None:
+                detail_keys.add("reason")
+            if "status" not in details or not set(details).issubset(detail_keys):
+                return None
+            p_status = details.get("status")
+            if not isinstance(p_status, str) or p_status not in ALLOWED_REMOTE_STATUSES:
+                return None
+            entry: Dict[str, str] = {"status": p_status}
+            if diagnostic is not None and safe_diagnostic_reason(details.get("reason")):
+                entry["reason"] = details["reason"]
+            parsed_providers[provider] = entry
+        if diagnostic is not None:
+            diagnostic["providers"] = parsed_providers
     if diagnostic is not None and safe_diagnostic_reason(value.get("reason")):
         diagnostic["reason"] = value["reason"]
-    status = value.get("status")
-    if isinstance(status, str) and status in ALLOWED_REMOTE_STATUSES:
-        return status
-    return None
+    return status
 
 
 def send_to_server(
@@ -663,7 +702,7 @@ def send_to_server(
     config: HostConfig,
     *,
     runner: Any = subprocess.run,
-    diagnostic: Optional[Dict[str, str]] = None,
+    diagnostic: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Send one validated request to the forced SSH command.
 
@@ -726,7 +765,7 @@ def send_to_server(
         # apply intentionally exits EX_TEMPFAIL after emitting a structured
         # retryable result. Preserve its safe reason, but never accept a
         # success response from a failed process or trust stderr as JSON.
-        remote_diagnostic: Dict[str, str] = {}
+        remote_diagnostic: Dict[str, Any] = {}
         status = parse_remote_status(
             getattr(result, "stdout", b""),
             remote_diagnostic if diagnostic is not None else None,
@@ -753,7 +792,7 @@ def send_to_server(
     return status or "retryable_error"
 
 
-def process_request(raw: bytes, config: HostConfig, *, runner: Any = subprocess.run, diagnostic: Optional[Dict[str, str]] = None) -> str:
+def process_request(raw: bytes, config: HostConfig, *, runner: Any = subprocess.run, diagnostic: Optional[Dict[str, Any]] = None) -> str:
     try:
         providers = validate_request(raw)
     except ProtocolError:
@@ -1264,7 +1303,7 @@ def run_host(
             wants_diagnostic = _parse_json_object(frame).get("diagnostics") is True
         except ProtocolError:
             wants_diagnostic = False
-        diagnostic = {} if wants_diagnostic else None
+        diagnostic: Optional[Dict[str, Any]] = {} if wants_diagnostic else None
         if config is None:
             status = "retryable_error"
             if diagnostic is not None:

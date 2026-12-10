@@ -898,6 +898,72 @@ class NativeHostTests(unittest.TestCase):
         self.assertEqual(native_host.read_frame(output_stream), b'{"status":"rejected_invalid"}')
         self.assertEqual(errors.getvalue(), "rsshub-cookie-sync: invalid_frame\n")
 
+    def test_multi_provider_response_is_validated_and_forwarded(self) -> None:
+        raw = json.dumps(
+            {
+                "version": 1,
+                "diagnostics": True,
+                "providers": {
+                    "zhihu": {"cookieHeader": "d_c0=a; z_c0=b"},
+                    "weibo": {"cookieHeader": "SUB=c"},
+                },
+            }
+        ).encode()
+        remote_stdout = json.dumps(
+            {
+                "status": "promoted",
+                "reason": "direct_sync",
+                "providers": {
+                    "zhihu": {"status": "unchanged", "reason": "direct_sync"},
+                    "weibo": {"status": "promoted", "reason": "direct_sync"},
+                },
+            }
+        ).encode()
+        output = io.BytesIO()
+        runner = mock.Mock(return_value=CompletedProcess([], 0, remote_stdout, b""))
+        with mock.patch.object(native_host, "load_config", return_value=self.config):
+            code = native_host.run_host(
+                config_path=Path("unused"),
+                stdin=io.BytesIO(native_host.encode_frame(raw)),
+                stdout=output,
+                stderr=io.StringIO(),
+                runner=runner,
+            )
+        self.assertEqual(code, 0)
+        output.seek(0)
+        self.assertEqual(
+            json.loads(native_host.read_frame(output)),
+            {
+                "status": "promoted",
+                "reason": "direct_sync",
+                "providers": {
+                    "zhihu": {"status": "unchanged", "reason": "direct_sync"},
+                    "weibo": {"status": "promoted", "reason": "direct_sync"},
+                },
+            },
+        )
+
+        # Malicious or malformed provider payloads must be rejected.
+        for bad_stdout in (
+            b'{"status":"promoted","providers":{"unknown":{"status":"promoted"}}}',
+            b'{"status":"promoted","providers":{"zhihu":{"status":"promoted","cookieHeader":"SECRET"}}}',
+            b'{"status":"promoted","providers":{"zhihu":{"status":"evil"}}}',
+            b'{"status":"promoted","providers":{}}',
+        ):
+            with self.subTest(bad_stdout=bad_stdout):
+                diag: dict = {}
+                self.assertIsNone(native_host.parse_remote_status(bad_stdout, diag))
+                self.assertEqual(diag, {})
+
+        # Secret reason inside valid provider entry is stripped rather than leaked.
+        diag = {}
+        status = native_host.parse_remote_status(
+            b'{"status":"promoted","providers":{"zhihu":{"status":"promoted","reason":"SECRET"}}}',
+            diag,
+        )
+        self.assertEqual(status, "promoted")
+        self.assertEqual(diag, {"providers": {"zhihu": {"status": "promoted"}}})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,9 @@ import {
   twitterCookieHeader,
   PROVIDERS,
   applicableCookies,
+  isSyncRelevantCookieChange,
   serializeCookieHeader,
+  prepareWeiboSyncHeader,
   prepareZhihuSyncHeader,
   sha256Hex,
 } from './lib/cookies.js';
@@ -20,27 +22,35 @@ import {
   sanitizeNativeConfigResponse,
 } from './lib/native-config.js';
 import {
+  ACTIVITY_STORAGE_KEY,
   DEFAULT_DEBOUNCE_MS,
   PERIODIC_SYNC_MINUTES,
   canSkipUpload,
+  createDefaultActivity,
   createDefaultState,
   debounceFireAt,
   parseDebounceAlarm,
+  sanitizeActivity,
   sanitizeState,
   updateProviderState,
 } from './lib/state.js';
 
 const STORAGE_KEY = 'rsshubCookieSyncState';
 const PERIODIC_ALARM = 'rsshub-cookie-sync:periodic';
+const BADGE_CLEAR_ALARM = 'rsshub-cookie-sync:clear-badge';
 const DEBOUNCE_PREFIX = 'rsshub-cookie-sync:debounce:';
+const ACCEPTED_SYNC_RESULTS = new Set(['unchanged', 'candidate_saved', 'promoted']);
 
 let state = createDefaultState();
+let activity = createDefaultActivity();
 let statePromise = null;
 // First cookie change of the current burst, per provider. In-memory only: if
 // the worker is restarted the window simply starts over.
 const debounceBurstStart = new Map();
 let stateWriteQueue = Promise.resolve();
+let activityWriteQueue = Promise.resolve();
 let syncQueue = Promise.resolve();
+let activeSyncPromise = null;
 
 class ExtensionApiError extends Error {
   constructor(code = 'api_error') {
@@ -129,9 +139,93 @@ function loadState() {
       state = createDefaultState();
       safeLog('state_unavailable');
     }
+    try {
+      const activityResult = await callChrome(
+        chromeContext().storage.local.get,
+        chromeContext().storage.local,
+        ACTIVITY_STORAGE_KEY,
+      );
+      activity = sanitizeActivity(activityResult?.[ACTIVITY_STORAGE_KEY]);
+      if (activity.inProgress && !activeSyncPromise) {
+        activity = { ...activity, inProgress: false };
+      }
+    } catch {
+      activity = createDefaultActivity();
+    }
     return state;
   })();
   return statePromise;
+}
+
+function persistActivity(nextActivity) {
+  activity = sanitizeActivity(nextActivity);
+  const snapshot = activity;
+  activityWriteQueue = activityWriteQueue
+    .catch(() => undefined)
+    .then(async () => {
+      try {
+        await callChrome(
+          chromeContext().storage.local.set,
+          chromeContext().storage.local,
+          { [ACTIVITY_STORAGE_KEY]: snapshot },
+        );
+      } catch {
+        safeLog('activity_write_failed');
+      }
+    });
+  return activityWriteQueue;
+}
+
+async function clearBadgeAlarm() {
+  const alarms = chromeContext()?.alarms;
+  if (!alarms?.clear) return;
+  try {
+    await invokeChrome(alarms.clear, alarms, BADGE_CLEAR_ALARM);
+  } catch {
+    // Ignore badge cleanup alarm failures.
+  }
+}
+
+async function updateActionBadge(kind, title = '') {
+  const action = chromeContext()?.action;
+  if (!action) return;
+  const invokeSafe = async (fn, ...args) => {
+    if (typeof fn !== 'function') return;
+    try {
+      await invokeChrome(fn, action, ...args);
+    } catch {
+      // Ignore badge update failures in headless or unsupported environments.
+    }
+  };
+  await clearBadgeAlarm();
+  if (kind === 'syncing') {
+    await invokeSafe(action.setBadgeBackgroundColor, { color: '#2563eb' });
+    await invokeSafe(action.setBadgeText, { text: '…' });
+    await invokeSafe(action.setTitle, { title: title || 'RSSHub Cookie Sync：后台同步中…' });
+    return;
+  }
+  if (kind === 'ok') {
+    await invokeSafe(action.setBadgeBackgroundColor, { color: '#15803d' });
+    await invokeSafe(action.setBadgeText, { text: '✓' });
+    await invokeSafe(action.setTitle, { title: title || 'RSSHub Cookie Sync：同步完成' });
+    const alarms = chromeContext()?.alarms;
+    if (alarms?.create) {
+      try {
+        await invokeChrome(alarms.create, alarms, BADGE_CLEAR_ALARM, { when: Date.now() + 6000 });
+      } catch {
+        // Ignore badge alarm scheduling failures.
+      }
+    }
+    return;
+  }
+  if (kind === 'error') {
+    await invokeSafe(action.setBadgeBackgroundColor, { color: '#b91c1c' });
+    await invokeSafe(action.setBadgeText, { text: '!' });
+    await invokeSafe(action.setTitle, { title: title || 'RSSHub Cookie Sync：部分站点需要处理' });
+    return;
+  }
+  await invokeSafe(action.setBadgeText, { text: '' });
+  await invokeSafe(action.setTitle, { title: title || 'RSSHub Cookie Sync' });
 }
 
 function persistState(nextState) {
@@ -300,80 +394,174 @@ async function logDiagnostic(entry) {
   }
 }
 
-async function performProviderSync(provider, reason) {
-  const started = Date.now();
-  const trigger = reason === 'manual' ? 'manual' : 'automatic';
-  await logDiagnostic({ provider, trigger, stage: 'collect', status: 'started' });
-  try {
-    return await performProviderSyncInternal(provider, reason);
-  } finally {
-    const result = state.providers[provider];
-    await logDiagnostic({ provider, trigger, stage: 'complete', status: result.lastResult ?? 'retryable_error', reason: result.lastReason, durationMs: Date.now() - started });
-  }
+async function logCompleteDiagnostic(provider, trigger, startedAt) {
+  const result = state.providers[provider];
+  await logDiagnostic({
+    provider,
+    trigger,
+    stage: 'complete',
+    status: result.lastResult ?? 'retryable_error',
+    reason: result.lastReason,
+    durationMs: Date.now() - startedAt,
+  });
 }
 
-async function performProviderSyncInternal(provider, reason) {
-  const now = Date.now();
-  const collection = await collectProvider(provider);
-  if (collection.error) {
-    await recordProvider(provider, {
-      result: localFailureResult(collection.error),
-      now,
-    });
-    return { status: collection.error };
-  }
-
-  let header = collection.header;
-  if (provider === 'zhihu') {
-    const prepared = prepareZhihuSyncHeader(header);
-    if (prepared.error) {
-      await recordProvider(provider, {
-        result: localFailureResult(prepared.error),
-        now,
-      });
-      return { status: 'retryable_error', reason: prepared.error };
-    }
-    header = prepared.header;
-  }
-
-  let hash;
-  try {
-    hash = await sha256Hex(header);
-  } catch {
-    await recordProvider(provider, {
-      result: { status: 'retryable_error', reason: 'hashing_failed' },
-      now,
-    });
-    return { status: 'hashing_failed' };
-  }
-
-  if (canSkipUpload(state.providers[provider], hash, reason, now)) {
-    // Same Cookie the server already confirmed: record the check, skip SSH.
-    await recordProvider(provider, { hash, now });
-    return { status: state.providers[provider].lastResult, reason: 'unchanged_skipped', reasonSource: reason };
-  }
-
-  let response;
-  try {
-    await logDiagnostic({ provider, trigger: reason === 'manual' ? 'manual' : 'automatic', stage: 'native', status: 'started' });
-    const payload = { ...createSyncPayload({ [provider]: header }), diagnostics: true };
-    response = await sendNativePayload(payload);
-  } catch {
-    await recordProvider(provider, {
-      hash,
-      result: { status: 'retryable_error', reason: 'native_host_unavailable' },
-      now,
-    });
-    return { status: 'native_host_unavailable' };
-  }
-
-  const result = sanitizeHostResult(response, provider);
-  await recordProvider(provider, {
-    hash,
-    result,
-    now,
+async function performBatchSync(providers, reason) {
+  const trigger = reason === 'manual' ? 'manual' : 'automatic';
+  const batchStartedAt = Date.now();
+  await persistActivity({
+    inProgress: true,
+    trigger,
+    providers: [...providers],
+    startedAt: batchStartedAt,
+    completedAt: null,
+    summary: null,
   });
-  return { status: result.status, reason: result.reason, reasonSource: reason };
+  if (trigger === 'manual') {
+    await updateActionBadge('syncing');
+  }
+
+  const startedAtByProvider = new Map();
+  const toUpload = {};
+  const results = {};
+
+  for (const provider of providers) {
+    const started = Date.now();
+    startedAtByProvider.set(provider, started);
+    await logDiagnostic({ provider, trigger, stage: 'collect', status: 'started' });
+
+    const collection = await collectProvider(provider);
+    if (collection.error) {
+      await recordProvider(provider, {
+        result: localFailureResult(collection.error),
+        now: started,
+      });
+      await logCompleteDiagnostic(provider, trigger, started);
+      results[provider] = { status: collection.error };
+      continue;
+    }
+
+    let header = collection.header;
+    if (provider === 'zhihu') {
+      const prepared = prepareZhihuSyncHeader(header);
+      if (prepared.error) {
+        await recordProvider(provider, {
+          result: localFailureResult(prepared.error),
+          now: started,
+        });
+        await logCompleteDiagnostic(provider, trigger, started);
+        results[provider] = { status: 'retryable_error', reason: prepared.error };
+        continue;
+      }
+      header = prepared.header;
+    } else if (provider === 'weibo') {
+      const prepared = prepareWeiboSyncHeader(header);
+      if (prepared.error) {
+        await recordProvider(provider, {
+          result: localFailureResult(prepared.error),
+          now: started,
+        });
+        await logCompleteDiagnostic(provider, trigger, started);
+        results[provider] = {
+          status: prepared.error === 'missing_cookie' ? 'missing_cookie' : 'retryable_error',
+          reason: prepared.error,
+        };
+        continue;
+      }
+      header = prepared.header;
+    }
+
+    let hash;
+    try {
+      hash = await sha256Hex(header);
+    } catch {
+      await recordProvider(provider, {
+        result: { status: 'retryable_error', reason: 'hashing_failed' },
+        now: started,
+      });
+      await logCompleteDiagnostic(provider, trigger, started);
+      results[provider] = { status: 'hashing_failed' };
+      continue;
+    }
+
+    if (canSkipUpload(state.providers[provider], hash, reason, started)) {
+      // Same Cookie the server already confirmed: record the check, skip SSH.
+      await recordProvider(provider, { hash, now: started });
+      await logCompleteDiagnostic(provider, trigger, started);
+      results[provider] = {
+        status: state.providers[provider].lastResult,
+        reason: 'unchanged_skipped',
+        reasonSource: reason,
+      };
+      continue;
+    }
+
+    toUpload[provider] = { header, hash };
+  }
+
+  const uploadProviders = Object.keys(toUpload);
+  if (uploadProviders.length > 0) {
+    if (trigger === 'automatic') {
+      await updateActionBadge('syncing');
+    }
+    for (const provider of uploadProviders) {
+      await logDiagnostic({ provider, trigger, stage: 'native', status: 'started' });
+    }
+    const headerMap = Object.fromEntries(
+      uploadProviders.map((provider) => [provider, toUpload[provider].header]),
+    );
+    let response;
+    let nativeFailed = false;
+    try {
+      const payload = { ...createSyncPayload(headerMap), diagnostics: true };
+      response = await sendNativePayload(payload);
+    } catch {
+      nativeFailed = true;
+    }
+
+    const finishedAt = Date.now();
+    for (const provider of uploadProviders) {
+      const { hash } = toUpload[provider];
+      if (nativeFailed) {
+        await recordProvider(provider, {
+          hash,
+          result: { status: 'retryable_error', reason: 'native_host_unavailable' },
+          now: finishedAt,
+        });
+        await logCompleteDiagnostic(provider, trigger, startedAtByProvider.get(provider));
+        results[provider] = { status: 'native_host_unavailable' };
+      } else {
+        const result = sanitizeHostResult(response, provider);
+        await recordProvider(provider, {
+          hash,
+          result,
+          now: finishedAt,
+        });
+        await logCompleteDiagnostic(provider, trigger, startedAtByProvider.get(provider));
+        results[provider] = { status: result.status, reason: result.reason, reasonSource: reason };
+      }
+    }
+  }
+
+  const succeeded = providers.filter(
+    (provider) => ACCEPTED_SYNC_RESULTS.has(state.providers[provider]?.lastResult),
+  ).length;
+  const allOk = providers.length > 0 && succeeded === providers.length;
+  await persistActivity({
+    inProgress: false,
+    trigger,
+    providers: [...providers],
+    startedAt: batchStartedAt,
+    completedAt: Date.now(),
+    summary: { succeeded, total: providers.length, allOk },
+  });
+  if (trigger === 'manual' || uploadProviders.length > 0 || !allOk) {
+    await updateActionBadge(
+      allOk ? 'ok' : 'error',
+      allOk ? 'RSSHub Cookie Sync：同步完成' : 'RSSHub Cookie Sync：部分站点需要处理',
+    );
+  }
+  return results;
 }
 
 function enqueueSync(task) {
@@ -382,27 +570,28 @@ function enqueueSync(task) {
   return run;
 }
 
-function automaticSync(reason, providers = PROVIDERS) {
-  return enqueueSync(async () => {
-    await loadState();
-    if (!state.enabled) return { status: 'paused' };
-    const result = {};
-    for (const provider of providers) {
-      result[provider] = await performProviderSync(provider, reason);
+function trackSync(promise) {
+  activeSyncPromise = promise;
+  return promise.finally(() => {
+    if (activeSyncPromise === promise) {
+      activeSyncPromise = null;
     }
-    return result;
   });
 }
 
-function manualSync(providers = PROVIDERS) {
-  return enqueueSync(async () => {
+function automaticSync(reason, providers = PROVIDERS) {
+  return trackSync(enqueueSync(async () => {
     await loadState();
-    const result = {};
-    for (const provider of providers) {
-      result[provider] = await performProviderSync(provider, 'manual');
-    }
-    return result;
-  });
+    if (!state.enabled) return { status: 'paused' };
+    return performBatchSync(providers, reason);
+  }));
+}
+
+function manualSync(providers = PROVIDERS) {
+  return trackSync(enqueueSync(async () => {
+    await loadState();
+    return performBatchSync(providers, 'manual');
+  }));
 }
 
 /**
@@ -469,7 +658,25 @@ async function getStatus() {
     enabled: state.enabled,
     permissions: await getPermissionsStatus(),
     providers: state.providers,
+    activity,
   };
+}
+
+async function startBackgroundManualSync(providers = PROVIDERS) {
+  await loadState();
+  if (!activeSyncPromise) {
+    await persistActivity({
+      inProgress: true,
+      trigger: 'manual',
+      providers: [...providers],
+      startedAt: Date.now(),
+      completedAt: null,
+      summary: null,
+    });
+    await updateActionBadge('syncing');
+    void manualSync(providers);
+  }
+  return { ok: true, started: true, ...(await getStatus()) };
 }
 
 async function setEnabled(enabled) {
@@ -501,6 +708,11 @@ async function handleMessage(message) {
     case 'clear-diagnostics':
       await updateDiagnostics(() => []);
       return { ok: true };
+    case 'start-sync':
+      if (message.provider !== undefined && !PROVIDERS.includes(message.provider)) {
+        return { ok: false, error: 'invalid_provider' };
+      }
+      return startBackgroundManualSync(message.provider ? [message.provider] : PROVIDERS);
     case 'sync-provider':
       if (!PROVIDERS.includes(message.provider)) return { ok: false, error: 'invalid_provider' };
       await manualSync([message.provider]);
@@ -532,6 +744,10 @@ function registerListeners() {
       void automaticSync('periodic');
       return;
     }
+    if (alarm.name === BADGE_CLEAR_ALARM) {
+      void updateActionBadge('clear');
+      return;
+    }
     const provider = parseDebounceAlarm(alarm.name);
     if (provider) {
       debounceBurstStart.delete(provider);
@@ -544,7 +760,7 @@ function registerListeners() {
       if (!state.enabled || !changeInfo?.cookie || typeof changeInfo.cookie !== 'object') return;
       for (const provider of PROVIDERS) {
         try {
-          if (applicableCookies(provider, [changeInfo.cookie]).length > 0) {
+          if (isSyncRelevantCookieChange(provider, changeInfo.cookie)) {
             await scheduleDebounce(provider);
           }
         } catch {

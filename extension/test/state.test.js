@@ -4,12 +4,14 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_DEBOUNCE_MS,
   MAX_DEBOUNCE_WAIT_MS,
+  createDefaultActivity,
   createDefaultState,
   UPLOAD_REFRESH_MS,
   canSkipUpload,
   debounceFireAt,
   nextDebounceAt,
   parseDebounceAlarm,
+  sanitizeActivity,
   sanitizeState,
   updateProviderState,
 } from '../lib/state.js';
@@ -114,4 +116,33 @@ test('an unchanged Cookie is only re-uploaded on start-up, manual sync or after 
   }
   // A check that fails does not advance the confirmation time.
   assert.equal(state.providers.zhihu.lastUploadAt, now - 1000);
+});
+
+test('activity state sanitizes metadata only and strips arbitrary fields', () => {
+  assert.deepEqual(createDefaultActivity(), {
+    inProgress: false,
+    trigger: null,
+    providers: [],
+    startedAt: null,
+    completedAt: null,
+    summary: null,
+  });
+  const cleaned = sanitizeActivity({
+    inProgress: true,
+    trigger: 'manual',
+    providers: ['zhihu', 'evil', 'zhihu', 'weibo'],
+    startedAt: 1700000000000,
+    completedAt: -1,
+    summary: { succeeded: 1, total: 2, allOk: false },
+    cookieHeader: 'secret=drop',
+  });
+  assert.deepEqual(cleaned, {
+    inProgress: true,
+    trigger: 'manual',
+    providers: ['zhihu', 'weibo'],
+    startedAt: 1700000000000,
+    completedAt: null,
+    summary: { succeeded: 1, total: 2, allOk: false },
+  });
+  assert.equal(JSON.stringify(cleaned).includes('secret'), false);
 });

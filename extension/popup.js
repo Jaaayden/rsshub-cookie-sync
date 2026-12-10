@@ -180,7 +180,21 @@ function renderProvider(provider, value, granted) {
   return card;
 }
 
+let syncing = false;
+let wasSyncing = false;
+
+function setSyncButtonsBusy(busy) {
+  syncing = busy;
+  syncButton.disabled = busy;
+  syncButton.textContent = busy ? '后台同步中…' : '立即同步';
+  document.querySelectorAll('.provider-actions button').forEach((button) => { button.disabled = busy; });
+}
+
 function renderStatus(status) {
+  const isBusy = status?.activity?.inProgress === true;
+  const previousBusy = wasSyncing;
+  wasSyncing = isBusy;
+  syncing = isBusy;
   enabledElement.checked = status?.enabled !== false;
   providersElement.replaceChildren();
   for (const provider of PROVIDERS) {
@@ -189,6 +203,26 @@ function renderStatus(status) {
     );
   }
   grantButton.disabled = Object.values(status?.permissions ?? {}).every(Boolean);
+  setSyncButtonsBusy(isBusy);
+  if (isBusy) {
+    const targets = status?.activity?.providers;
+    const targetText = Array.isArray(targets) && targets.length === 1
+      ? `正在后台重试${PROVIDER_LABELS[targets[0]] ?? targets[0]}`
+      : '正在后台同步';
+    showNotice(`${targetText}，可放心关闭弹窗继续浏览网页（扩展图标会显示进度和结果）。`);
+  } else if (previousBusy) {
+    const requested = status?.activity?.providers?.length ? status.activity.providers : PROVIDERS;
+    const summary = syncSummary(status?.providers, requested);
+    const startedAt = status?.activity?.startedAt;
+    const completedAt = status?.activity?.completedAt;
+    const elapsedText = Number.isFinite(startedAt) && Number.isFinite(completedAt) && completedAt >= startedAt
+      ? `（用时 ${((completedAt - startedAt) / 1000).toFixed(1)}s）`
+      : '';
+    showNotice(`${summary.text}${elapsedText}`, summary.kind);
+    if (document.querySelector('#diagnostics')?.open) {
+      void loadDiagnostics();
+    }
+  }
 }
 
 const { refresh, refreshFromButton } = createPopupActions({
@@ -206,11 +240,14 @@ grantButton.addEventListener('click', async () => {
       showNotice('未授予站点权限。', 'error');
       return;
     }
-    showNotice('权限已授予，正在同步…');
-    const response = await sendMessage({ type: 'sync-now' });
+    showNotice('权限已授予，已在后台开始同步，可随时关闭弹窗…');
+    const response = await sendMessage({ type: 'start-sync' });
     if (!response?.ok) throw new Error('sync_failed');
-    const summary = syncSummary(response.providers);
-    showNotice(summary.text, summary.kind);
+    renderStatus(response);
+    if (response.activity?.inProgress !== true) {
+      const summary = syncSummary(response.providers);
+      showNotice(summary.text, summary.kind);
+    }
   } catch {
     showNotice('权限请求失败，请重试。', 'error');
   } finally {
@@ -221,26 +258,27 @@ grantButton.addEventListener('click', async () => {
   }
 });
 
-let syncing = false;
 async function runSync(provider) {
   if (syncing) return;
-  syncing = true;
-  syncButton.disabled = true;
-  document.querySelectorAll('.provider-actions button').forEach((button) => { button.disabled = true; });
-  showNotice(provider ? `正在重试${PROVIDER_LABELS[provider]}…` : '正在读取并同步 Cookie…');
+  setSyncButtonsBusy(true);
+  showNotice(
+    provider
+      ? `已在后台重试${PROVIDER_LABELS[provider]}，可放心关闭弹窗继续浏览网页…`
+      : '已在后台开始同步，可放心关闭弹窗继续浏览网页…',
+  );
   try {
-    const response = await sendMessage(provider ? { type: 'sync-provider', provider } : { type: 'sync-now' });
+    const response = await sendMessage(provider ? { type: 'start-sync', provider } : { type: 'start-sync' });
     if (!response?.ok) throw new Error('sync_failed');
     renderStatus(response);
-    const summary = syncSummary(response.providers, provider ? [provider] : PROVIDERS);
-    showNotice(summary.text, summary.kind);
+    if (response.activity?.inProgress !== true) {
+      const summary = syncSummary(response.providers, provider ? [provider] : PROVIDERS);
+      showNotice(summary.text, summary.kind);
+    }
   } catch {
+    setSyncButtonsBusy(false);
     showNotice('无法完成同步请求，请查看诊断日志和 Native Host 状态。', 'error');
   } finally {
-    syncing = false;
-    syncButton.disabled = false;
-    document.querySelectorAll('.provider-actions button').forEach((button) => { button.disabled = false; });
-    if (document.querySelector('#diagnostics').open) await loadDiagnostics();
+    if (document.querySelector('#diagnostics')?.open) await loadDiagnostics();
   }
 }
 
@@ -277,6 +315,20 @@ enabledElement.addEventListener('change', async () => {
 });
 
 void refresh();
+
+let storageRefreshQueued = false;
+globalThis.chrome?.storage?.onChanged?.addListener((changes, areaName) => {
+  if (areaName && areaName !== 'local') return;
+  if (!changes || (!Object.hasOwn(changes, 'rsshubCookieSyncState') && !Object.hasOwn(changes, 'rsshubCookieSyncActivity'))) {
+    return;
+  }
+  if (storageRefreshQueued) return;
+  storageRefreshQueued = true;
+  Promise.resolve().then(async () => {
+    storageRefreshQueued = false;
+    await refresh();
+  });
+});
 
 const logOutput = document.querySelector('#diagnostic-output');
 const logNotice = document.querySelector('#diagnostic-notice');

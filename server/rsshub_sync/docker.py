@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import Any, Callable, Optional, Sequence, Tuple
 
 from .clock import Clock
 from .config import RuntimeConfig, _validate_compose_project, _validate_compose_service
@@ -108,16 +108,46 @@ class DockerCompose:
             return None
         return result.stdout.strip()[:64]
 
-    def wait_healthy(self) -> bool:
+    def _status_and_health(self, container_id: str) -> Tuple[Optional[str], Optional[str]]:
+        if not CONTAINER_ID_RE.fullmatch(container_id):
+            return None, None
+        result = self.runner.run(
+            [
+                "docker",
+                "inspect",
+                "--format={{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}",
+                container_id,
+            ],
+            timeout=15.0,
+            capture=True,
+        )
+        if result.returncode != 0:
+            return None, None
+        raw = result.stdout.strip()[:64]
+        if "|" in raw:
+            status, health = raw.split("|", 1)
+            return status.strip(), health.strip()
+        status = self._inspect(container_id, "{{.State.Status}}")
+        health = self._inspect(container_id, "{{if .State.Health}}{{.State.Health.Status}}{{end}}")
+        return status, health
+
+    def wait_healthy(self, health_probe: Optional[Callable[[], Any]] = None) -> bool:
         deadline = self.clock.now() + max(0.0, self.config.health_timeout)
-        while self.clock.now() <= deadline:
+        poll = min(self.config.health_poll_seconds, 0.5)
+        max_iterations = max(200, int(max(0.0, self.config.health_timeout) / max(poll, 0.1)) + 20)
+        iterations = 0
+        while self.clock.now() <= deadline and iterations < max_iterations:
+            iterations += 1
             container_id = self._container_id()
             if container_id:
-                status = self._inspect(container_id, "{{.State.Status}}")
-                health = self._inspect(container_id, "{{if .State.Health}}{{.State.Health.Status}}{{end}}")
+                status, health = self._status_and_health(container_id)
                 if status == "running" and health in ("healthy", ""):
                     return True
+                if status == "running" and health == "starting" and health_probe is not None:
+                    probe = health_probe()
+                    if getattr(probe, "ok", False):
+                        return True
                 if status in ("exited", "dead", "created") or health == "unhealthy":
                     return False
-            self.clock.sleep(min(self.config.health_poll_seconds, 1.0))
+            self.clock.sleep(poll)
         return False

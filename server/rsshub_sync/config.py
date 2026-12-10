@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qsl, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .constants import ALLOWED_RSSHUB_HOSTS, ALLOWED_WEIBO_HOST, ALLOWED_ZHIHU_HOST, COMPOSE_PROJECT_RE, COMPOSE_SERVICE_RE, DEFAULT_CANDIDATE_DIR, DEFAULT_COMPOSE_FILE, DEFAULT_CONFIG_FILE, DEFAULT_LIVE_ENV, DEFAULT_LOCK_FILE, DEFAULT_PROJECT, DEFAULT_SERVICE, DEFAULT_STATE_FILE, MAX_INPUT_BYTES, PROVIDERS
 from .errors import InvalidInput, SyncError
@@ -124,6 +126,21 @@ class RuntimeConfig:
     bark_base_url: Optional[str] = None
     bark_device_key: Optional[str] = None
     bark_push_url: Optional[str] = None
+    notify_on_success: bool = False
+    notify_on_recovery: bool = False
+    failure_threshold: int = 4
+    auth_failure_threshold: int = 2
+    repeat_cooldown_seconds: Optional[int] = None
+    quiet_hours_enabled: bool = False
+    quiet_hours_start: str = "23:00"
+    quiet_hours_end: str = "08:00"
+    quiet_hours_timezone: str = "Asia/Shanghai"
+
+    @property
+    def effective_repeat_cooldown(self) -> int:
+        if self.repeat_cooldown_seconds is not None:
+            return self.repeat_cooldown_seconds
+        return self.notification_cooldown
 
     @classmethod
     def from_file(
@@ -192,7 +209,7 @@ class RuntimeConfig:
                 if not isinstance(configured, str):
                     raise SyncError("configuration is invalid")
                 values[field] = configured
-            for section_name in ("rsshub", "providers", "bark", "timeouts"):
+            for section_name in ("rsshub", "providers", "bark", "timeouts", "notifications"):
                 if section_name in data and not isinstance(data[section_name], dict):
                     raise SyncError("configuration is invalid")
             rsshub = data.get("rsshub", {})
@@ -204,6 +221,24 @@ class RuntimeConfig:
             weibo = providers.get("weibo", {})
             bark = data.get("bark", {})
             timeouts = data.get("timeouts", {})
+            notifications = data.get("notifications", {})
+            quiet_hours = notifications.get("quiet_hours", {})
+            if not isinstance(quiet_hours, dict):
+                raise SyncError("configuration is invalid")
+            repeat_cooldown = notifications.get("repeat_cooldown_seconds")
+            if repeat_cooldown is not None and (
+                isinstance(repeat_cooldown, bool) or not isinstance(repeat_cooldown, int)
+            ):
+                raise SyncError("configuration contains an invalid timeout")
+            failure_threshold = notifications.get("failure_threshold", cls.failure_threshold)
+            auth_failure_threshold = notifications.get("auth_failure_threshold", cls.auth_failure_threshold)
+            if (
+                isinstance(failure_threshold, bool)
+                or not isinstance(failure_threshold, int)
+                or isinstance(auth_failure_threshold, bool)
+                or not isinstance(auth_failure_threshold, int)
+            ):
+                raise SyncError("configuration is invalid")
             values.update(
                 {
                     "sync_mode": data.get("sync_mode", cls.sync_mode),
@@ -219,6 +254,15 @@ class RuntimeConfig:
                     "health_poll_seconds": float(timeouts.get("health_poll_seconds", cls.health_poll_seconds)),
                     "notification_cooldown": int(data.get("notification_cooldown", cls.notification_cooldown)),
                     "moments_interval": int(data.get("moments_interval_seconds", cls.moments_interval)),
+                    "notify_on_success": notifications.get("notify_on_success", cls.notify_on_success),
+                    "notify_on_recovery": notifications.get("notify_on_recovery", cls.notify_on_recovery),
+                    "failure_threshold": failure_threshold,
+                    "auth_failure_threshold": auth_failure_threshold,
+                    "repeat_cooldown_seconds": repeat_cooldown,
+                    "quiet_hours_enabled": quiet_hours.get("enabled", cls.quiet_hours_enabled),
+                    "quiet_hours_start": quiet_hours.get("start", cls.quiet_hours_start),
+                    "quiet_hours_end": quiet_hours.get("end", cls.quiet_hours_end),
+                    "quiet_hours_timezone": quiet_hours.get("timezone", cls.quiet_hours_timezone),
                 }
             )
             # The preferred form stores the Bark key in the JSON body.  A full
@@ -248,8 +292,10 @@ class RuntimeConfig:
         if not isinstance(self.rsshub_routes, dict):
             raise SyncError("invalid RSSHub routes")
         for provider, route in self.rsshub_routes.items():
+            allowed_prefix = "/" + provider + "/"
+            allowed_check = "/api/" + provider + "/check-cookie"
             if (provider not in PROVIDERS or not isinstance(route, str)
-                    or not route.startswith("/" + provider + "/")
+                    or not (route.startswith(allowed_prefix) or route == allowed_check)
                     or len(route) > 2048 or any(ord(c) < 33 or ord(c) == 127 for c in route)
                     or "\\" in route or urlsplit(route).query or urlsplit(route).fragment
                     or any(part in (".", "..") for part in route.split("/"))):
@@ -351,3 +397,25 @@ class RuntimeConfig:
                 or any(ord(char) < 32 or ord(char) == 127 for char in value)
             ):
                 raise SyncError("configuration contains an invalid Bark key")
+        for flag in (self.notify_on_success, self.notify_on_recovery, self.quiet_hours_enabled):
+            if type(flag) is not bool:
+                raise SyncError("configuration contains an invalid notification flag")
+        for threshold in (self.failure_threshold, self.auth_failure_threshold):
+            if isinstance(threshold, bool) or not isinstance(threshold, int) or not 1 <= threshold <= 100:
+                raise SyncError("configuration contains an invalid notification threshold")
+        if self.repeat_cooldown_seconds is not None and (
+            isinstance(self.repeat_cooldown_seconds, bool)
+            or not isinstance(self.repeat_cooldown_seconds, int)
+            or not 0 <= self.repeat_cooldown_seconds <= 31 * 24 * 60 * 60
+        ):
+            raise SyncError("configuration contains an invalid timeout")
+        for hhmm in (self.quiet_hours_start, self.quiet_hours_end):
+            if not isinstance(hhmm, str) or not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", hhmm):
+                raise SyncError("configuration contains an invalid quiet hours time")
+        if not isinstance(self.quiet_hours_timezone, str) or not self.quiet_hours_timezone.strip():
+            raise SyncError("configuration contains an invalid quiet hours timezone")
+        try:
+            ZoneInfo(self.quiet_hours_timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            if self.quiet_hours_timezone != "Asia/Shanghai":
+                raise SyncError("configuration contains an invalid quiet hours timezone") from exc
