@@ -119,9 +119,15 @@ class InstallTests(unittest.TestCase):
         manifest = json.loads(paths["manifest_path"].read_text(encoding="utf-8"))
         self.assertEqual(manifest["allowed_origins"], [f"chrome-extension://{self.extension_id}/"])
         self.assertEqual(manifest["path"], str(paths["launcher_path"]))
+        primary_python = str(install._launcher_python_candidates(None)[0])
         launcher = paths["launcher_path"].read_text(encoding="utf-8")
-        self.assertIn(str(Path(os.sys.executable).expanduser().absolute()), launcher)
+        uninstall_launcher = paths["uninstall_script"].read_text(encoding="utf-8")
+        self.assertIn(primary_python, launcher)
+        self.assertIn(primary_python, uninstall_launcher)
         self.assertIn('"$@"', launcher)
+        self.assertIn('"$@"', uninstall_launcher)
+        self.assertEqual(subprocess.run(["sh", "-n", str(paths["launcher_path"])], check=False).returncode, 0)
+        self.assertEqual(subprocess.run(["sh", "-n", str(paths["uninstall_script"])], check=False).returncode, 0)
 
     def test_key_generation_uses_ssh_keygen_without_shell(self) -> None:
         def fake_keygen(argv: list[str], **kwargs: object) -> CompletedProcess[object]:
@@ -865,6 +871,92 @@ class InstallTests(unittest.TestCase):
         self.assertIn('NF < 2', bootstrap.read_text(encoding="utf-8"))
         result = subprocess.run(["sh", "-n", str(bootstrap)], check=False)
         self.assertEqual(result.returncode, 0)
+
+    def test_launcher_prefers_stable_shim_over_versioned_target(self) -> None:
+        versioned = self.root / "Cellar" / "python@3.15" / "bin" / "python3.15"
+        versioned.parent.mkdir(parents=True)
+        versioned.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        versioned.chmod(0o755)
+        stable_shim = self.root / "homebrew" / "bin" / "python3"
+        stable_shim.parent.mkdir(parents=True)
+        stable_shim.symlink_to(versioned)
+        fallback_one = self.root / "usr-local" / "bin" / "python3"
+        fallback_two = self.root / "usr" / "bin" / "python3"
+        shims = (stable_shim, fallback_one, fallback_two)
+
+        candidates = install._launcher_python_candidates(versioned, stable_shims=shims)
+        self.assertEqual(candidates, (stable_shim, fallback_one, fallback_two))
+        self.assertNotIn(versioned, candidates)
+
+        host_path = self.app_dir / "native_host.py"
+        with mock.patch.object(install, "STABLE_PYTHON_SHIMS", shims):
+            launcher_text = install._native_launcher(versioned, host_path).decode("utf-8")
+            uninstall_text = install._uninstall_launcher(
+                versioned,
+                self.root / "uninstall.py",
+                app_support_dir=self.app_dir,
+                edge_manifest_dir=self.edge_dir,
+            ).decode("utf-8")
+
+        for text in (launcher_text, uninstall_text):
+            self.assertIn(str(stable_shim), text)
+            self.assertIn(str(fallback_one), text)
+            self.assertIn(str(fallback_two), text)
+            self.assertNotIn(str(versioned), text)
+            self.assertLess(text.index(str(stable_shim)), text.index(str(fallback_one)))
+            self.assertLess(text.index(str(fallback_one)), text.index(str(fallback_two)))
+            result = subprocess.run(["sh", "-n"], input=text, text=True, check=False)
+            self.assertEqual(result.returncode, 0)
+
+    def test_launcher_falls_back_when_primary_python_is_removed(self) -> None:
+        target = self.root / "echo_args.py"
+        target.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+        missing = self.root / "missing-python"
+        current = Path(os.sys.executable)
+        launcher = self.root / "native_host"
+        launcher.write_bytes(install._render_python_launcher((missing, current), (target,)))
+        launcher.chmod(0o700)
+
+        ok = subprocess.run([str(launcher), "--flag", "value with spaces"], capture_output=True, text=True, check=False)
+        self.assertEqual(ok.returncode, 0)
+        self.assertEqual(ok.stderr, "")
+        self.assertEqual(json.loads(ok.stdout), ["--flag", "value with spaces"])
+
+        missing_only = self.root / "native_host_missing"
+        missing_only.write_bytes(
+            install._render_python_launcher((missing, self.root / "also-missing"), (target,))
+        )
+        missing_only.chmod(0o700)
+        fail = subprocess.run([str(missing_only)], capture_output=True, text=True, check=False)
+        self.assertEqual(fail.returncode, 127)
+        self.assertEqual(fail.stdout, "")
+        self.assertIn("python3", fail.stderr)
+
+    def test_launcher_maps_apple_developer_python_to_usr_bin_python3(self) -> None:
+        xcode_python = Path("/Applications/Xcode-16.4.0.app/Contents/Developer/usr/bin/python3")
+        clt_python = Path("/Library/Developer/CommandLineTools/usr/bin/python3")
+        system_python = Path("/usr/bin/python3")
+        shims = (Path("/opt/homebrew/bin/python3"), Path("/usr/local/bin/python3"), system_python)
+
+        def fake_is_file(path_obj: Path) -> bool:
+            return path_obj in {xcode_python, clt_python, system_python}
+
+        def fake_access(path_val: object, mode: int) -> bool:
+            return Path(str(path_val)) in {xcode_python, clt_python, system_python}
+
+        def fake_resolve(path_obj: Path, strict: bool = False) -> Path:
+            return path_obj
+
+        with (
+            mock.patch.object(Path, "is_file", fake_is_file),
+            mock.patch.object(install.os, "access", side_effect=fake_access),
+            mock.patch.object(Path, "resolve", fake_resolve),
+        ):
+            for dev_python in (xcode_python, clt_python):
+                candidates = install._launcher_python_candidates(dev_python, stable_shims=shims)
+                self.assertEqual(candidates[0], system_python)
+                self.assertNotIn(dev_python, candidates)
+                self.assertEqual(candidates, (system_python, shims[0], shims[1]))
 
     def test_custom_install_roots_cannot_target_broad_or_external_directories(self) -> None:
         with self.assertRaises(install.InstallError):

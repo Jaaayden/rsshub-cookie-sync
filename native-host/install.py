@@ -71,6 +71,11 @@ DEFAULT_UNINSTALL_DIR = (
     Path.home() / "Library" / "Application Support" / "rsshub-cookie-sync"
 )
 DEFAULT_SSH_BINARY = "/usr/bin/ssh"
+STABLE_PYTHON_SHIMS = (
+    Path("/opt/homebrew/bin/python3"),
+    Path("/usr/local/bin/python3"),
+    Path("/usr/bin/python3"),
+)
 DEDICATED_IDENTITY_NAME = "rsshub-cookie-sync"
 EXTENSION_ID_LENGTH = 32
 
@@ -510,21 +515,90 @@ def build_manifest(host_path: Path, extension_id: str, name: str = HOST_NAME) ->
     }
 
 
-def _native_launcher(python_executable: Optional[Path], host_path: Path) -> bytes:
-    """Create a launcher that does not depend on Edge's GUI process PATH."""
+def _is_apple_developer_python(interpreter: Path) -> bool:
+    text = str(interpreter)
+    return text.startswith("/Library/Developer/CommandLineTools/") or (
+        text.startswith("/Applications/Xcode") and "/Contents/Developer/" in text
+    )
 
+
+def _launcher_python_candidates(
+    python_executable: Optional[Path],
+    *,
+    stable_shims: Optional[Sequence[Path]] = None,
+) -> tuple[Path, ...]:
+    """Return ordered Python candidates favoring stable shims over versioned paths."""
+
+    shims = STABLE_PYTHON_SHIMS if stable_shims is None else stable_shims
     raw_python = python_executable or Path(sys.executable)
     try:
-        # Keep the stable command discovered by ``command -v python3`` (for
-        # example /opt/homebrew/bin/python3) instead of resolving it to a
-        # versioned Homebrew Cellar path that disappears on upgrade.
+        # Homebrew and Xcode expand sys.executable to versioned paths such as
+        # /opt/homebrew/opt/python@3.15/bin/python3.15. Prefer a stable shim
+        # when it resolves to the same binary so upgrades do not break Edge.
         interpreter = raw_python.expanduser().absolute()
     except (OSError, RuntimeError) as exc:
         raise InstallError("无法确定当前 Python 解释器") from exc
     if not interpreter.is_absolute() or not interpreter.is_file() or not os.access(interpreter, os.X_OK):
         raise InstallError("当前 Python 解释器不可执行")
-    command = " ".join((shlex.quote(str(interpreter)), shlex.quote(str(host_path))))
-    return f'#!/bin/sh\nexec {command} "$@"\n'.encode("utf-8")
+
+    try:
+        resolved_interpreter = interpreter.resolve(strict=True)
+    except OSError:
+        resolved_interpreter = interpreter
+
+    primary: Optional[Path] = None
+    for shim in shims:
+        try:
+            if shim.is_file() and os.access(shim, os.X_OK) and shim.resolve(strict=True) == resolved_interpreter:
+                primary = shim
+                break
+        except OSError:
+            continue
+
+    if primary is None and _is_apple_developer_python(interpreter):
+        system_python = Path("/usr/bin/python3")
+        if system_python in shims and system_python.is_file() and os.access(system_python, os.X_OK):
+            primary = system_python
+
+    if primary is None:
+        primary = interpreter
+
+    candidates: list[Path] = [primary]
+    for shim in shims:
+        if shim not in candidates:
+            candidates.append(shim)
+    return tuple(candidates)
+
+
+def _render_python_launcher(
+    candidates: Sequence[Path],
+    target_args: Sequence[object],
+    *,
+    strict_shell: bool = False,
+) -> bytes:
+    """Render a POSIX launcher that tries candidate Python binaries in order."""
+
+    quoted_candidates = " ".join(shlex.quote(str(candidate)) for candidate in candidates)
+    quoted_args = " ".join(shlex.quote(str(value)) for value in target_args)
+    header = "#!/bin/sh\nset -eu\n" if strict_shell else "#!/bin/sh\n"
+    script = (
+        f"{header}"
+        f"for python_bin in {quoted_candidates}; do\n"
+        '    if [ -f "$python_bin" ] && [ -x "$python_bin" ]; then\n'
+        f'        exec "$python_bin" {quoted_args} "$@"\n'
+        "    fi\n"
+        "done\n"
+        "echo 'rsshub-cookie-sync: 未找到可用的 python3 解释器' >&2\n"
+        "exit 127\n"
+    )
+    return script.encode("utf-8")
+
+
+def _native_launcher(python_executable: Optional[Path], host_path: Path) -> bytes:
+    """Create a launcher that does not depend on Edge's GUI process PATH."""
+
+    candidates = _launcher_python_candidates(python_executable)
+    return _render_python_launcher(candidates, (host_path,), strict_shell=False)
 
 
 def _uninstall_launcher(
@@ -542,27 +616,18 @@ def _uninstall_launcher(
     ``--purge-key`` or other future options through ``"$@"``.
     """
 
-    raw_python = python_executable or Path(sys.executable)
-    try:
-        # See _native_launcher: retain a stable Homebrew shim rather than a
-        # versioned Cellar path.
-        interpreter = raw_python.expanduser().absolute()
-    except (OSError, RuntimeError) as exc:
-        raise InstallError("无法确定当前 Python 解释器") from exc
-    if not interpreter.is_absolute() or not interpreter.is_file() or not os.access(interpreter, os.X_OK):
-        raise InstallError("当前 Python 解释器不可执行")
-    command = " ".join(
-        shlex.quote(str(value))
-        for value in (
-            interpreter,
+    candidates = _launcher_python_candidates(python_executable)
+    return _render_python_launcher(
+        candidates,
+        (
             uninstall_python,
             "--app-support-dir",
             app_support_dir,
             "--edge-manifest-dir",
             edge_manifest_dir,
-        )
+        ),
+        strict_shell=True,
     )
-    return f'#!/bin/sh\nset -eu\nexec {command} "$@"\n'.encode("utf-8")
 
 
 def build_config(
