@@ -1,6 +1,6 @@
 # RSSHub Cookie Sync Edge 扩展
 
-[返回项目总览](../README.md)
+[返回项目总览](../README.zh-CN.md)
 
 这是 Microsoft Edge Manifest V3 扩展。它读取当前 Edge Default Profile 中适用于知乎、微博实际请求地址的 Cookie，以及 X/Twitter 的 `auth_token`，通过本机 Native Host 发送到你自己的 RSSHub 服务器。
 
@@ -144,7 +144,7 @@ retryable_error
 curl -fsSL https://github.com/Jaaayden/rsshub-cookie-sync/releases/latest/download/install-macos.sh | sh -s -- uninstall
 ```
 
-两个入口都会默认保留 `~/.ssh/rsshub-cookie-sync`、对应 `.pub` 和 `~/.ssh/known_hosts`。如果是从源码目录安装、且固定入口不可用，才使用兼容命令 `python3 native-host/uninstall.py`；不要为卸载递归删除用户目录。服务端固定卸载命令、curl bootstrap 和 secret 保留边界见[项目总览](../README.md#卸载顺序)。
+两个入口都会默认保留 `~/.ssh/rsshub-cookie-sync`、对应 `.pub` 和 `~/.ssh/known_hosts`。如果是从源码目录安装、且固定入口不可用，才使用兼容命令 `python3 native-host/uninstall.py`；不要为卸载递归删除用户目录。服务端固定卸载命令、curl bootstrap 和 secret 保留边界见[项目总览](../README.zh-CN.md#卸载顺序)。
 
 ## 测试和打包
 

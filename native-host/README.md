@@ -1,6 +1,6 @@
 # RSSHub Cookie Sync Native Messaging Host
 
-[返回项目总览](../README.md)
+[返回项目总览](../README.zh-CN.md)
 
 Native Host 是 Edge 扩展和 RSSHub 服务器之间的本机桥接程序。它使用 Python 3.9+ 标准库，不需要安装第三方包，也不会保存 Cookie。
 

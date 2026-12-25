@@ -114,7 +114,7 @@ python3 native-host/install.py --activate-dedicated-key
 
 默认 `direct` 模式不调用 provider 登录态探针；`rejected_invalid` 通常表示凭证格式检查未通过，或当前 X 多账号令牌池不受支持。只有显式设置 `sync_mode: "verified"` 时，这个结果才可能表示上游登录态探针拒绝了凭证。direct 模式细节见[同步模式与订阅监控](route-monitoring.md)。
 
-如果自动链路暂时不可用，也可以在扩展中复制对应 Cookie，再在服务器运行 `rsshub-cookie-sync manual-update --provider zhihu` 或 `--provider weibo` 的完整安装路径命令。具体命令见[项目首页的手动应急更新](../README.md#手动应急更新-cookie)。不要直接编辑 `rsshub.env`，否则会绕过格式检查、健康检查和回滚事务。
+如果自动链路暂时不可用，也可以在扩展中复制对应 Cookie，再在服务器运行 `rsshub-cookie-sync manual-update --provider zhihu` 或 `--provider weibo` 的完整安装路径命令。具体命令见[项目首页的手动应急更新](../README.zh-CN.md#手动应急更新-cookie)。不要直接编辑 `rsshub.env`，否则会绕过格式检查、健康检查和回滚事务。
 
 ## 扩展显示 `server_error`
 

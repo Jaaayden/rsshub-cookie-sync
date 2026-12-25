@@ -1,6 +1,6 @@
 # RSSHub Cookie Sync 服务端
 
-[返回项目总览](../README.md)
+[返回项目总览](../README.zh-CN.md)
 
 这里的程序运行在 RSSHub 所在的 Linux 服务器上。默认接收 Edge 上传的凭证并直接安全更新 RSSHub，不调用独立上游登录探针。systemd 每 15 分钟检查服务及配置的实际订阅路由，详见 [同步模式与订阅监控](../docs/route-monitoring.md)。
 
@@ -252,7 +252,7 @@ Release 也会附带同版本 `uninstall-server.sh` 和 `SHA256SUMS`，便于固
 
 ## 相关说明
 
-- [项目总览和新手安装](../README.md)
+- [项目总览和新手安装](../README.zh-CN.md)
 - [Native Host 安装](../native-host/README.md)
 - [Compose 高级说明](../docs/advanced-compose.md)
 - [安全策略](../SECURITY.md)
