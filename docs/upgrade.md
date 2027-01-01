@@ -1,8 +1,9 @@
-# 从旧版本升级到 v1.5.0
+# 从旧版本升级到 v2027.1.0
 
 ## 这个版本改了什么
 
-- **三站后台登录保活。** 扩展新增“后台登录保活”开关（默认开启）：每 12 小时通过静默 `fetch` 保持知乎与 X/Twitter 活跃；每 24 小时通过非激活后台标签页自动加载一次 `https://m.weibo.cn/` 触发微博 SSO 无感续签并在几秒后自动关闭（仅在已有正常浏览器窗口时执行，不抢焦点、不额外申请权限）。
+- **v2027.1.0 微博保活与稳定性修复：** 微博改为每 30 分钟静默检测 `m.weibo.cn/api/config`，在会话满 5 天（7 天硬过期前）或检测到失效时通过新浪 SSO 后台非激活页提前续签、等待多跳重定向收敛并复核登录态，未确认恢复时不误推保活时间戳；修复 MV3 Service Worker 冷唤醒重置闹钟的问题；Native Host 启动器改用稳定 `python3` shim 并增加回退；升级双语 README 与 `MITNC-1.1` 协议。
+- **v1.5.0 三站后台登录保活。** 扩展新增“后台登录保活”开关（默认开启）：每 12 小时通过静默 `fetch` 保持知乎与 X/Twitter 活跃；微博自 `v2027.1.0` 起改为每 30 分钟静默检测并在满 5 天或失效时通过新浪 SSO 非激活后台页自动续签并关闭（仅在已有正常浏览器窗口时执行、不抢焦点、不额外申请权限）。
 - **只同步核心登录态并合并单次 SSH 批量同步。** 知乎只同步 `d_c0; z_c0`、微博只保留核心登录字段，避免浏览时的追踪 Cookie 频繁触发重建；多站点手动或定时同步合并为单次 SSH 与最多一次容器重建，弹窗支持点击后立即关闭、通过扩展图标徽章展示进度与结果。
 - **降噪告警与快速就绪检测。** 服务端默认静默成功与恢复通知、支持 Bark 夜间免打扰与登录态过期直达链接、将巡检HTTP探测移出文件锁、在 `docker inspect` 显示 `running|starting` 时直接通过本机 `/healthz` 提速就绪判定，并新增 `/api/zhihu/check-cookie` 轻量巡检与微博 503 过期复核。
 - **v1.4.2 累积改进：** 修复重装后监控定时器停止的问题、保留已有 Bark 密钥、Native Host 改名为 `io.github.jaaayden.rsshub_cookie_sync`、安装器校验 `SHA256SUMS` 并改用 `rsshub_sync` Python 包。
@@ -58,14 +59,14 @@ curl -fsSL https://github.com/Jaaayden/rsshub-cookie-sync/releases/latest/downlo
 
 ## 3. 更新 Edge 扩展
 
-1. 下载 [v1.5.0 扩展 ZIP](https://github.com/Jaaayden/rsshub-cookie-sync/releases/download/v1.5.0/rsshub-cookie-sync-extension.zip)，解压到临时目录。
+1. 下载 [v2027.1.0 扩展 ZIP](https://github.com/Jaaayden/rsshub-cookie-sync/releases/download/v2027.1.0/rsshub-cookie-sync-extension.zip)，解压到临时目录。
 2. 在 `edge://extensions` 找到 RSSHub Cookie Sync，确认原来加载的扩展目录。用解压后包含 `manifest.json` 的目录内文件替换原扩展目录中的对应文件，避免多套一层目录。
-3. 点击该扩展的“重新加载”，确认页面显示版本 **1.5.0**。不用移除再安装扩展；保留原目录和固定扩展 ID。
+3. 点击该扩展的“重新加载”，确认页面显示版本 **2027.1.0**。不用移除再安装扩展；保留原目录和固定扩展 ID。
 4. 打开扩展，进入“连接设置”，点击“重新读取设置”，确认 Native Host 可用，服务器地址、端口和密钥文件名仍正确。如果提示 Native Host 不可用，说明第 2 步还没做或没成功：先完成第 2 步，再回来重新加载扩展。
 5. 点击“授权站点权限”，允许知乎和微博新增的精确 HTTP host 权限。Chromium 会根据 Cookie 的 `Secure` 属性检查对应 host 权限，因此这一步用于读取 `d_c0` 等非 Secure Cookie；扩展仍通过 HTTPS URL 查询 Cookie，不会用 HTTP 请求知乎或微博。升级旧于 v1.3.0 的版本时，也授予新增的 `x.com` 和 `twitter.com` 权限，并在同一个 Edge Default Profile 登录 [X](https://x.com)。
 6. 点击“立即同步”。确认知乎、微博（以及已配置 X 时的 X/Twitter）卡片出现结果后，恢复自动同步开关。
 
-可从 [v1.5.0 Release](https://github.com/Jaaayden/rsshub-cookie-sync/releases/tag/v1.5.0) 下载 `SHA256SUMS`；将其与 ZIP 放在同一目录后运行：
+可从 [v2027.1.0 Release](https://github.com/Jaaayden/rsshub-cookie-sync/releases/tag/v2027.1.0) 下载 `SHA256SUMS`；将其与 ZIP 放在同一目录后运行：
 
 ```sh
 grep ' rsshub-cookie-sync-extension.zip$' SHA256SUMS | shasum -a 256 -c -

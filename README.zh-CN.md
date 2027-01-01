@@ -49,7 +49,7 @@
 - **默认直接同步（`sync_mode: "direct"`）：** 仅检查凭证格式并原子更新 raw `env_file`，不以脆弱的独立上游探针阻断上传。需要旧版探针与候选切换时，可显式设置 `sync_mode: "verified"`。
 - **只同步核心登录态（v1.5.0）：** 知乎仅保留 `d_c0; z_c0`、微博仅保留核心字段（`ALF`、`SCF`、`SUB`、`SUBP`、`SSOLoginState`）、X/Twitter 仅上传裸 `auth_token`，避免追踪 Cookie 变化触发无效重建。
 - **单次 SSH 批量同步：** 多站点手动或定时同步合并为单次 Native Host / SSH 调用与最多一次 RSSHub 容器重建；点击后可立即关闭弹窗，通过扩展图标徽章（`…` / `✓` / `!`）查看进度与结果。
-- **三站后台登录保活（v1.5.0）：** 默认开启，每 12 小时通过静默 `fetch` 保活知乎与 X/Twitter；微博每 30 分钟静默检测登录态，在会话满 5 天（7 天硬过期前）或失效时通过新浪 SSO 非激活后台标签页自动续签并关闭（仅在已有正常窗口时执行、不抢焦点）。
+- **三站后台登录保活：** 默认开启，每 12 小时通过静默 `fetch` 保活知乎与 X/Twitter；微博每 30 分钟静默检测登录态，在会话满 5 天（7 天硬过期前）或失效时通过新浪 SSO 非激活后台标签页自动续签并关闭（仅在已有正常窗口时执行、不抢焦点）。
 - **15 分钟路由巡检与 Bark 降噪告警：** systemd 定时器检查实际订阅路由（或 `/api/<provider>/check-cookie`），不因长期未发动态误报登录失效；支持 Bark 夜间免打扰、默认静默成功/恢复及登录态过期直达链接。详见 [同步模式与订阅监控](docs/route-monitoring.md)。
 - **最小权限与原子回滚：** 项目专用 Ed25519 密钥、受限强制命令账号 `rsshub-sync`、严格主机指纹校验、`0600` 的 `format: raw` env 文件及健康检查失败自动回滚；扩展不持久化 Cookie。
 
@@ -190,7 +190,7 @@ flowchart LR
 <details>
 <summary><strong>X/Twitter 同步与旧版本升级（必读）</strong></summary>
 
-**升级严格顺序：服务端 → Mac Native Host → Edge 扩展**，完整说明见 [从旧版本升级到 v1.5.0](docs/upgrade.md)。v1.4.0 起 Native Host 注册名称改为 `io.github.jaaayden.rsshub_cookie_sync`（新版安装器会同时保留旧名 manifest），所以必须先更新 Mac Native Host 再更新扩展。
+**升级严格顺序：服务端 → Mac Native Host → Edge 扩展**，完整说明见 [从旧版本升级到 v2027.1.0](docs/upgrade.md)。v1.4.0 起 Native Host 注册名称改为 `io.github.jaaayden.rsshub_cookie_sync`（新版安装器会同时保留旧名 manifest），所以必须先更新 Mac Native Host 再更新扩展。
 
 - 优先读取 `x.com` 的 `auth_token`，缺失时才回退 `twitter.com`；不混用两域，冲突时停止本次采集。目前仅支持单账号。
 - 已有逗号分隔的多账号 `TWITTER_AUTH_TOKEN` 会原样保留，不自动接管，状态报告 `twitter_token_pool_unsupported`。
@@ -317,7 +317,7 @@ systemctl is-active rsshub-cookie-sync-monitor.timer
 ## 相关文档
 
 - [docs/agent-setup.md](./docs/agent-setup.md) — AI Agent 可执行安装与验证剧本（英文）
-- [docs/upgrade.md](./docs/upgrade.md) — 从旧版本升级到 v1.5.0
+- [docs/upgrade.md](./docs/upgrade.md) — 从旧版本升级到 v2027.1.0
 - [docs/route-monitoring.md](./docs/route-monitoring.md) — 同步模式与 15 分钟订阅路由监控
 - [docs/troubleshooting.md](./docs/troubleshooting.md) — 诊断日志、错误码与安全恢复
 - [docs/advanced-compose.md](./docs/advanced-compose.md) — 非标准 Compose 布局与 `--replace-deployment`

@@ -49,7 +49,7 @@ Sync your logged-in Zhihu, Weibo, and X/Twitter sessions from Microsoft Edge dir
 - **Direct sync by default (`sync_mode: "direct"`):** Validates credential format and atomically updates RSSHub's raw `env_file` without blocking on fragile upstream login probes. Optional `sync_mode: "verified"` restores legacy upstream probes and standby candidates.
 - **Minimal core cookies only:** Uploads only `d_c0; z_c0` for Zhihu, core session fields (`ALF`, `SCF`, `SUB`, `SUBP`, `SSOLoginState`) for Weibo, and a bare `auth_token` for X/Twitter — ignoring volatile tracking cookies that trigger unnecessary restarts.
 - **Batched single-SSH sync:** Multi-provider manual or periodic sync runs in one Native Host / SSH call with at most one RSSHub container recreate. Close the popup immediately while progress shows on the extension icon badge (`…` / `✓` / `!`).
-- **Background login keep-alive (v1.5.0):** Optional toggle (on by default) checks Zhihu/X every 12 h via silent `fetch`, and checks Weibo every 30 min silently — proactively renewing via Sina SSO in a non-active auto-closing background tab at day 5 (before the 7-day hard expiry) or immediately if logged out.
+- **Background login keep-alive:** Optional toggle (on by default) checks Zhihu/X every 12 h via silent `fetch`, and checks Weibo every 30 min silently — proactively renewing via Sina SSO in a non-active auto-closing background tab at day 5 (before the 7-day hard expiry) or immediately if logged out.
 - **Route monitoring & quiet Bark alerts:** A `systemd` timer checks RSSHub health and configured feed routes (or `/api/<provider>/check-cookie`) every 15 minutes — zero false alarms just because an account hasn't posted recently. Supports Bark quiet hours, silent success/recovery, and direct login URLs.
 - **Strict isolation & rollback:** Dedicated Ed25519 key, restricted `rsshub-sync` forced-command user, `StrictHostKeyChecking=yes`, Compose `format: raw` secret file (`0600`), health-check rollback, and zero persistent cookie storage in the browser extension.
 
@@ -188,7 +188,7 @@ This uses the exact same validation, atomic write, health check, and rollback pa
 <details>
 <summary><strong>X/Twitter sync & upgrading</strong></summary>
 
-- Upgrade in order: **Server → Mac Native Host → Edge Extension**. Full v1.5.0 notes: [docs/upgrade.md](./docs/upgrade.md) (Chinese).
+- Upgrade in order: **Server → Mac Native Host → Edge Extension**. Full v2027.1.0 notes: [docs/upgrade.md](./docs/upgrade.md) (Chinese).
 - Extension reads `auth_token` from `https://x.com/` first, falling back to `https://twitter.com/` only if absent (never mixes domains; stops on conflict).
 - Single-account only: existing comma-separated `TWITTER_AUTH_TOKEN` pools are preserved untouched (`twitter_token_pool_unsupported`).
 - Legacy `sync_mode: "verified"` accesses `x.com` and `api.x.com` directly without inheriting proxy env vars.
@@ -294,7 +294,7 @@ See [SECURITY.md](./SECURITY.md) (Chinese) for vulnerability reporting and full 
 ## Documentation
 
 - [docs/agent-setup.md](./docs/agent-setup.md) — Executable AI Agent installation & verification playbook (English)
-- [docs/upgrade.md](./docs/upgrade.md) — Upgrading from older versions to v1.5.0 (Chinese)
+- [docs/upgrade.md](./docs/upgrade.md) — Upgrading from older versions to v2027.1.0 (Chinese)
 - [docs/route-monitoring.md](./docs/route-monitoring.md) — Sync modes & 15-minute subscription route monitoring (Chinese)
 - [docs/troubleshooting.md](./docs/troubleshooting.md) — Error codes, diagnostics & safe recovery (Chinese)
 - [docs/advanced-compose.md](./docs/advanced-compose.md) — Non-standard Compose layouts & `--replace-deployment` (Chinese)
