@@ -871,13 +871,48 @@ test('start-sync runs non-blockingly in background, updates badge, and ignores n
   }
 });
 
-test('keep-alive uses silent fetch for Zhihu/X and background tab for Weibo without leaking cookies', async () => {
+test('keep-alive checks Weibo silently, renews proactively via SSO multi-hop tab, and respects cooldowns', async () => {
   const previousChrome = globalThis.chrome;
   const previousFetch = globalThis.fetch;
+  const nowSec = Math.floor(Date.now() / 1000);
+  let weiboCookies = [
+    { ...fakeCookie('weibo'), name: 'SUB', value: 'weibo-sub-v1' },
+    { ...fakeCookie('weibo'), name: 'SSOLoginState', value: String(nowSec - 60) },
+  ];
+  let weiboConfigBody = { ok: 1, data: { login: true, uid: '1758596601' } };
+  let weiboConfigStatus = 200;
+  let tabCreateHook = null;
   const fake = makeChrome({ syncStatus: 'unchanged' });
+  fake.chrome.cookies.getAll = (details, callback) => {
+    fake.cookieReads.push(structuredClone(details));
+    if (details.url.includes('weibo')) {
+      callback(weiboCookies);
+      return;
+    }
+    if (details.url.includes('zhihu')) {
+      callback([{ ...fakeCookie('zhihu'), name: 'd_c0', value: 'fake-device', secure: false }, fakeCookie('zhihu')]);
+      return;
+    }
+    callback([fakeCookie('twitter')]);
+  };
+  const originalCreate = fake.chrome.tabs.create;
+  fake.chrome.tabs.create = (details, callback) => {
+    if (tabCreateHook) {
+      tabCreateHook(details, callback);
+      return;
+    }
+    originalCreate(details, callback);
+  };
   const fetched = [];
   globalThis.fetch = async (url, options) => {
     fetched.push({ url, options });
+    if (url.includes('m.weibo.cn/api/config')) {
+      return {
+        ok: weiboConfigStatus >= 200 && weiboConfigStatus < 300,
+        status: weiboConfigStatus,
+        json: async () => weiboConfigBody,
+      };
+    }
     return { ok: true, status: 200 };
   };
   globalThis.chrome = fake.chrome;
@@ -887,40 +922,110 @@ test('keep-alive uses silent fetch for Zhihu/X and background tab for Weibo with
 
     assert.ok(
       fake.alarmCalls.some(
-        (call) => call.operation === 'create' && call.name === 'rsshub-cookie-sync:keepalive' && call.details.periodInMinutes === 60,
+        (call) => call.operation === 'create' && call.name === 'rsshub-cookie-sync:keepalive' && call.details.periodInMinutes === 30,
       ),
     );
 
-    const status = await sendMessage(fake.events.message, { type: 'run-keepalive', settleMs: 0 });
-    assert.equal(status.ok, true);
-    assert.equal(status.keepAliveEnabled, true);
+    // 1. Healthy Weibo session (< 5 days): silent config check only, zero tabs opened.
+    fake.events.alarm.dispatch({ name: 'rsshub-cookie-sync:keepalive' });
+    await waitFor(
+      () =>
+        fake.storage.rsshubCookieSyncState?.providers?.zhihu?.lastKeepAliveAt > 0 &&
+        fake.storage.rsshubCookieSyncState?.providers?.weibo?.lastKeepAliveAt > 0 &&
+        fake.storage.rsshubCookieSyncState?.providers?.twitter?.lastKeepAliveAt > 0,
+      'alarm-driven keep-alive should complete all three providers',
+    );
+    await waitFor(() => fetched.length === 3, 'all three silent fetches should run');
     assert.deepEqual(
       fetched.map((item) => item.url),
-      ['https://www.zhihu.com/api/v4/me?include=is_realname', 'https://x.com/home'],
+      [
+        'https://www.zhihu.com/api/v4/me?include=is_realname',
+        'https://m.weibo.cn/api/config',
+        'https://x.com/home',
+      ],
     );
     assert.ok(fetched.every((item) => item.options.credentials === 'include'));
-    assert.equal(fake.tabCalls.filter((c) => c.op === 'create').length, 1);
-    assert.deepEqual(
-      {
-        url: fake.tabCalls[0].url,
-        active: fake.tabCalls[0].active,
-        windowId: fake.tabCalls[0].windowId,
-      },
-      { url: 'https://m.weibo.cn/', active: false, windowId: 101 },
-    );
-    assert.equal(fake.tabCalls.filter((c) => c.op === 'remove').length, 1);
-    assert.equal(fake.storage.rsshubCookieSyncKeepAliveTab, null);
-    assert.ok(status.providers.zhihu.lastKeepAliveAt > 0);
-    assert.ok(status.providers.weibo.lastKeepAliveAt > 0);
-    assert.ok(status.providers.twitter.lastKeepAliveAt > 0);
+    assert.equal(fake.tabCalls.filter((c) => c.op === 'create').length, 0);
 
-    // When no Edge window is open, Weibo keep-alive skips creating a window.
+    // 2. Aged Weibo session (>= 5 days): opens SSO renew URL and waits across multi-hop redirect.
+    const oldSec = Math.floor(Date.now() / 1000) - 6 * 24 * 60 * 60;
+    weiboCookies = [
+      { ...fakeCookie('weibo'), name: 'SUB', value: 'weibo-sub-old' },
+      { ...fakeCookie('weibo'), name: 'SSOLoginState', value: String(oldSec) },
+    ];
+    let closedBeforeSecondHop = false;
+    tabCreateHook = (details, callback) => {
+      const id = 777;
+      fake.tabCalls.push({ op: 'create', id, ...details });
+      callback({ id, status: 'loading', ...details });
+      setTimeout(() => {
+        // First hop completes (login.php META redirect page)
+        fake.events.tabUpdated.dispatch(id, { status: 'complete' });
+      }, 5);
+      setTimeout(() => {
+        // Second hop starts loading before settle completes; must not be closed yet.
+        closedBeforeSecondHop = fake.tabCalls.some((c) => c.op === 'remove' && c.tabId === id);
+        fake.events.tabUpdated.dispatch(id, { status: 'loading' });
+      }, 15);
+      setTimeout(() => {
+        weiboCookies = [
+          { ...fakeCookie('weibo'), name: 'SUB', value: 'weibo-sub-rotated' },
+          { ...fakeCookie('weibo'), name: 'SSOLoginState', value: String(Math.floor(Date.now() / 1000)) },
+        ];
+        fake.events.tabUpdated.dispatch(id, { status: 'complete' });
+      }, 25);
+    };
+    const proactiveStatus = await sendMessage(fake.events.message, {
+      type: 'run-keepalive',
+      provider: 'weibo',
+      settleMs: 40,
+    });
+    assert.equal(proactiveStatus.ok, true);
+    assert.equal(closedBeforeSecondHop, false, 'multi-hop SSO redirect must not close after first complete event');
+    const ssoTab = fake.tabCalls.find((c) => c.op === 'create' && c.id === 777);
+    assert.ok(ssoTab, `expected SSO tab to be created, got: ${JSON.stringify(fake.tabCalls)} diag=${JSON.stringify(fake.storage.rsshubCookieSyncDiagnostics)}`);
+    assert.ok(ssoTab.url.startsWith('https://login.sina.com.cn/sso/login.php?'));
+    assert.equal(ssoTab.active, false);
+    assert.equal(ssoTab.windowId, 101);
+    assert.ok(fake.tabCalls.some((c) => c.op === 'remove' && c.tabId === 777));
+    assert.equal(fake.storage.rsshubCookieSyncKeepAliveTab, null);
+    assert.ok(proactiveStatus.providers.weibo.lastKeepAliveAt > 0);
+    assert.ok(proactiveStatus.providers.weibo.lastKeepAliveTabAt > 0);
+    assert.ok(
+      fake.storage.rsshubCookieSyncDiagnostics.some(
+        (entry) => entry.stage === 'keepalive' && entry.status === 'ok' && entry.reason === 'weibo_proactive_renew',
+      ),
+    );
+    assert.equal(JSON.stringify(fake.storage).includes('weibo-sub-rotated'), false);
+
+    // 3. Logged-out session where renewal still reports logged_out: updates lastKeepAliveTabAt only.
+    tabCreateHook = null;
+    weiboConfigBody = { ok: 1, data: { login: false } };
+    fake.storage.rsshubCookieSyncState.providers.weibo.lastKeepAliveAt = 1000;
+    fake.storage.rsshubCookieSyncState.providers.weibo.lastKeepAliveTabAt = 1000;
+    const beforeFailedTab = fake.storage.rsshubCookieSyncState.providers.weibo.lastKeepAliveAt;
+    const failedStatus = await sendMessage(fake.events.message, {
+      type: 'run-keepalive',
+      provider: 'weibo',
+      settleMs: 0,
+    });
+    // In-memory state inside background.js tracks lastKeepAliveAt from step 2; verify it did not advance after failed renewal.
+    assert.equal(failedStatus.providers.weibo.lastKeepAliveAt, proactiveStatus.providers.weibo.lastKeepAliveAt);
+    assert.ok(failedStatus.providers.weibo.lastKeepAliveTabAt >= proactiveStatus.providers.weibo.lastKeepAliveTabAt);
+    assert.ok(failedStatus.providers.weibo.lastKeepAliveTabAt > beforeFailedTab);
+    assert.ok(
+      fake.storage.rsshubCookieSyncDiagnostics.some(
+        (entry) => entry.stage === 'keepalive' && entry.status === 'retryable_error' && entry.reason === 'weibo_renew_unconfirmed',
+      ),
+    );
+
+    // 4. When no Edge window is open, Weibo keep-alive skips creating a window.
     fake.setNormalWindows([]);
     const beforeTabs = fake.tabCalls.length;
     await sendMessage(fake.events.message, { type: 'run-keepalive', provider: 'weibo', settleMs: 0 });
     assert.equal(fake.tabCalls.length, beforeTabs);
 
-    // Unpermitted provider is skipped without network or tab creation.
+    // 5. Unpermitted provider is skipped without network or tab creation.
     fake.setNormalWindows([{ id: 101, focused: true, type: 'normal' }]);
     fake.setPermissionsGranted(false);
     const beforeDeniedFetch = fetched.length;
@@ -928,7 +1033,7 @@ test('keep-alive uses silent fetch for Zhihu/X and background tab for Weibo with
     assert.equal(fetched.length, beforeDeniedFetch);
     assert.equal(fake.tabCalls.length, beforeTabs);
 
-    // Disabling keep-alive stops alarm-driven refreshes.
+    // 6. Disabling keep-alive stops alarm-driven refreshes.
     fake.setPermissionsGranted(true);
     const disabled = await sendMessage(fake.events.message, { type: 'set-keepalive-enabled', enabled: false });
     assert.equal(disabled.keepAliveEnabled, false);
@@ -936,7 +1041,7 @@ test('keep-alive uses silent fetch for Zhihu/X and background tab for Weibo with
     await flush();
     assert.equal(fetched.length, beforeDeniedFetch);
 
-    // Orphaned keep-alive tab ID persisted across worker restarts is cleaned on startup.
+    // 7. Orphaned keep-alive tab ID persisted across worker restarts is cleaned on startup.
     fake.storage.rsshubCookieSyncKeepAliveTab = 987;
     fake.events.startup.dispatch();
     await waitFor(
@@ -947,5 +1052,34 @@ test('keep-alive uses silent fetch for Zhihu/X and background tab for Weibo with
   } finally {
     globalThis.chrome = previousChrome;
     globalThis.fetch = previousFetch;
+  }
+});
+
+test('cold worker wake does not recreate alarms whose period is unchanged', async () => {
+  const previousChrome = globalThis.chrome;
+  const fake = makeChrome();
+  const existing = {
+    'rsshub-cookie-sync:periodic': { name: 'rsshub-cookie-sync:periodic', periodInMinutes: 15 },
+    'rsshub-cookie-sync:keepalive': { name: 'rsshub-cookie-sync:keepalive', periodInMinutes: 60 },
+  };
+  fake.chrome.alarms.get = (name, callback) => {
+    callback(existing[name]);
+  };
+  globalThis.chrome = fake.chrome;
+  try {
+    await import(`../background.js?alarm-preserve=${Date.now()}-${Math.random()}`);
+    await flush();
+    assert.equal(
+      fake.alarmCalls.filter((c) => c.operation === 'create' && c.name === 'rsshub-cookie-sync:periodic').length,
+      0,
+      'unchanged periodic alarm must not be reset on wake',
+    );
+    assert.equal(
+      fake.alarmCalls.filter((c) => c.operation === 'create' && c.name === 'rsshub-cookie-sync:keepalive').length,
+      1,
+      'keepalive alarm with outdated period must be updated',
+    );
+  } finally {
+    globalThis.chrome = previousChrome;
   }
 });

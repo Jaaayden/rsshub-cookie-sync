@@ -8,6 +8,8 @@ import {
   serializeCookieHeader,
   prepareWeiboSyncHeader,
   prepareZhihuSyncHeader,
+  parseWeiboSessionIssuedAtMs,
+  classifyWeiboConfigResponse,
   sha256Hex,
 } from './lib/cookies.js';
 import {
@@ -34,6 +36,7 @@ import {
   parseDebounceAlarm,
   sanitizeActivity,
   sanitizeState,
+  shouldRenewWeiboSession,
   updateProviderState,
 } from './lib/state.js';
 
@@ -50,6 +53,12 @@ const KEEPALIVE_URLS = Object.freeze({
   weibo: 'https://m.weibo.cn/',
   twitter: 'https://x.com/home',
 });
+const WEIBO_CONFIG_URL = 'https://m.weibo.cn/api/config';
+
+function weiboSsoRenewUrl(nowMs = Date.now()) {
+  const rand = (nowMs / 1000).toFixed(4);
+  return `https://login.sina.com.cn/sso/login.php?url=https%3A%2F%2Fm.weibo.cn%2F&_rand=${rand}&gateway=1&service=sinawap&entry=sinawap&useticket=1&returntype=META&sudaref=&_client_version=0.6.36`;
+}
 
 let state = createDefaultState();
 let activity = createDefaultActivity();
@@ -616,19 +625,37 @@ async function cookieForCopy(provider) {
   return { ok: true, provider, cookieHeader: collection.header };
 }
 
-async function ensurePeriodicAlarm() {
+async function ensureAlarm(alarms, name, periodInMinutes, createInfo, forceRecreate) {
+  if (!forceRecreate && typeof alarms.get === 'function') {
+    try {
+      const existing = await callChrome(alarms.get, alarms, name);
+      if (existing && existing.periodInMinutes === periodInMinutes) {
+        return;
+      }
+    } catch {
+      // Fall through and recreate the alarm if reading fails.
+    }
+  }
+  await invokeChrome(alarms.create, alarms, name, createInfo);
+}
+
+async function ensurePeriodicAlarm({ forceRecreate = false } = {}) {
+  const alarms = chromeContext()?.alarms;
+  if (!alarms?.create) return;
   try {
-    await invokeChrome(
-      chromeContext().alarms.create,
-      chromeContext().alarms,
+    await ensureAlarm(
+      alarms,
       PERIODIC_ALARM,
+      PERIODIC_SYNC_MINUTES,
       { periodInMinutes: PERIODIC_SYNC_MINUTES },
+      forceRecreate,
     );
-    await invokeChrome(
-      chromeContext().alarms.create,
-      chromeContext().alarms,
+    await ensureAlarm(
+      alarms,
       KEEPALIVE_ALARM,
-      { delayInMinutes: 10, periodInMinutes: KEEPALIVE_INTERVAL_MINUTES },
+      KEEPALIVE_INTERVAL_MINUTES,
+      { delayInMinutes: 2, periodInMinutes: KEEPALIVE_INTERVAL_MINUTES },
+      forceRecreate,
     );
   } catch {
     safeLog('alarm_setup_failed');
@@ -690,17 +717,78 @@ async function keepAliveFetch(url, timeoutMs = 15000) {
   }
 }
 
-function waitForTabComplete(tabId, maxWaitMs = 20000) {
-  const tabs = chromeContext()?.tabs;
+async function checkWeiboSession(timeoutMs = 15000) {
+  if (typeof globalThis.fetch !== 'function') return 'transient';
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => { controller.abort(); }, timeoutMs) : null;
+  try {
+    const response = await globalThis.fetch(WEIBO_CONFIG_URL, {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: {
+        Accept: 'application/json, text/plain, */*',
+        'MWeibo-Pwa': '1',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!response) return 'transient';
+    let payload = null;
+    if (typeof response.json === 'function') {
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+    }
+    return classifyWeiboConfigResponse(response.status, payload);
+  } catch {
+    return 'transient';
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+function waitForTabSettle(tabId, { settleMs = 5000, maxWaitMs = 25000, cookieSettleMs = 1500 } = {}) {
+  const browser = chromeContext();
+  const tabs = browser?.tabs;
+  const cookies = browser?.cookies;
   if (!tabs?.onUpdated?.addListener) {
-    return new Promise((resolve) => setTimeout(resolve, Math.min(maxWaitMs, 1000)));
+    return new Promise((resolve) => setTimeout(() => resolve({ cookieUpdated: false }), Math.min(maxWaitMs, 1000)));
   }
   return new Promise((resolve) => {
     let settled = false;
-    let timer = null;
-    const onUpdated = (updatedTabId, changeInfo) => {
-      if (updatedTabId === tabId && changeInfo?.status === 'complete') {
+    let cookieUpdated = false;
+    let maxTimer = null;
+    let settleTimer = null;
+
+    const clearSettleTimer = () => {
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+    };
+
+    const scheduleSettle = (delayMs) => {
+      clearSettleTimer();
+      if (delayMs <= 0) {
         finish();
+        return;
+      }
+      settleTimer = setTimeout(finish, delayMs);
+    };
+
+    const onUpdated = (updatedTabId, changeInfo) => {
+      if (updatedTabId !== tabId) return;
+      if (changeInfo?.status === 'loading') {
+        // Multi-hop SSO redirects (<meta refresh> / location.replace) start a
+        // new navigation after an earlier complete event; cancel early close.
+        clearSettleTimer();
+        return;
+      }
+      if (changeInfo?.status === 'complete') {
+        scheduleSettle(cookieUpdated ? Math.min(settleMs, cookieSettleMs) : settleMs);
       }
     };
     const onRemoved = (removedTabId) => {
@@ -708,25 +796,45 @@ function waitForTabComplete(tabId, maxWaitMs = 20000) {
         finish();
       }
     };
+    const onCookieChanged = (changeInfo) => {
+      if (!changeInfo || changeInfo.removed === true) return;
+      const cookie = changeInfo.cookie;
+      if (!cookie || typeof cookie !== 'object') return;
+      if (cookie.name !== 'SUB' && cookie.name !== 'SSOLoginState') return;
+      try {
+        if (isSyncRelevantCookieChange('weibo', cookie)) {
+          cookieUpdated = true;
+          scheduleSettle(Math.min(settleMs, cookieSettleMs));
+        }
+      } catch {
+        // Ignore malformed cookie change events.
+      }
+    };
     const finish = () => {
       if (settled) return;
       settled = true;
-      if (timer !== null) clearTimeout(timer);
+      if (maxTimer !== null) clearTimeout(maxTimer);
+      clearSettleTimer();
       try {
         tabs.onUpdated?.removeListener?.(onUpdated);
         tabs.onRemoved?.removeListener?.(onRemoved);
+        cookies?.onChanged?.removeListener?.(onCookieChanged);
       } catch {
         // Ignore listener teardown issues.
       }
-      resolve();
+      resolve({ cookieUpdated });
     };
+
     tabs.onUpdated.addListener(onUpdated);
     tabs.onRemoved?.addListener?.(onRemoved);
-    timer = setTimeout(finish, maxWaitMs);
+    cookies?.onChanged?.addListener?.(onCookieChanged);
+    maxTimer = setTimeout(finish, maxWaitMs);
     if (typeof tabs.get === 'function') {
       void callChrome(tabs.get, tabs, tabId).then(
         (tab) => {
-          if (tab?.status === 'complete') finish();
+          if (tab?.status === 'complete' && settleTimer === null) {
+            scheduleSettle(cookieUpdated ? Math.min(settleMs, cookieSettleMs) : settleMs);
+          }
         },
         () => {
           finish();
@@ -736,7 +844,7 @@ function waitForTabComplete(tabId, maxWaitMs = 20000) {
   });
 }
 
-async function keepAliveWeiboTab({ settleMs = 4000, maxWaitMs = 20000 } = {}) {
+async function keepAliveWeiboTab({ url = weiboSsoRenewUrl(), settleMs = 5000, maxWaitMs = 25000 } = {}) {
   const browser = chromeContext();
   if (typeof browser?.tabs?.create !== 'function' || typeof browser?.tabs?.remove !== 'function') {
     return { ok: false, skipped: true };
@@ -759,7 +867,7 @@ async function keepAliveWeiboTab({ settleMs = 4000, maxWaitMs = 20000 } = {}) {
   let tab;
   try {
     tab = await callChrome(browser.tabs.create, browser.tabs, {
-      url: KEEPALIVE_URLS.weibo,
+      url,
       active: false,
       ...(windowId !== undefined ? { windowId } : {}),
     });
@@ -780,11 +888,8 @@ async function keepAliveWeiboTab({ settleMs = 4000, maxWaitMs = 20000 } = {}) {
   }
 
   try {
-    await waitForTabComplete(tab.id, maxWaitMs);
-    if (settleMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, settleMs));
-    }
-    return { ok: true };
+    const settleResult = await waitForTabSettle(tab.id, { settleMs, maxWaitMs });
+    return { ok: true, cookieUpdated: settleResult?.cookieUpdated === true };
   } finally {
     try {
       await callChrome(browser.tabs.remove, browser.tabs, tab.id);
@@ -800,7 +905,23 @@ async function keepAliveWeiboTab({ settleMs = 4000, maxWaitMs = 20000 } = {}) {
   }
 }
 
+async function readWeiboSessionSnapshot() {
+  const collection = await collectProvider('weibo');
+  if (collection.error) return { issuedAtMs: null, hash: null };
+  const prepared = prepareWeiboSyncHeader(collection.header);
+  if (prepared.error) return { issuedAtMs: null, hash: null };
+  const issuedAtMs = parseWeiboSessionIssuedAtMs(prepared.header);
+  let hash = null;
+  try {
+    hash = await sha256Hex(prepared.header);
+  } catch {
+    hash = null;
+  }
+  return { issuedAtMs, hash };
+}
+
 async function keepAliveProvider(provider, options = {}) {
+  const { force = false, settleMs, maxWaitMs } = options;
   let granted = false;
   try {
     granted = await hasProviderPermission(provider);
@@ -810,12 +931,92 @@ async function keepAliveProvider(provider, options = {}) {
   if (!granted) return { status: 'permission_required' };
 
   if (provider === 'weibo') {
-    const tabResult = await keepAliveWeiboTab(options);
-    if (tabResult.skipped) return { status: 'skipped_no_window' };
-    if (!tabResult.ok) return { status: 'error' };
-    await recordProvider('weibo', { lastKeepAliveAt: Date.now() });
-    void automaticSync('keepalive:weibo', ['weibo']);
-    return { status: 'ok' };
+    const preSnapshot = await readWeiboSessionSnapshot();
+    const now = Date.now();
+    let sessionStatus = 'logged_out';
+    let decision = { renew: true, reason: 'forced' };
+    if (!force) {
+      sessionStatus = await checkWeiboSession();
+      decision = shouldRenewWeiboSession({
+        sessionStatus,
+        issuedAtMs: preSnapshot.issuedAtMs,
+        lastTabAt: state.providers.weibo?.lastKeepAliveTabAt,
+        now,
+        force: false,
+      });
+    }
+    if (!decision.renew) {
+      if (sessionStatus === 'logged_in') {
+        await recordProvider('weibo', { lastKeepAliveAt: now });
+        return { status: 'ok', reason: decision.reason };
+      }
+      return { status: decision.reason === 'cooldown' ? 'cooldown' : 'error', reason: decision.reason };
+    }
+
+    const startedAt = Date.now();
+    await logDiagnostic({ provider: 'weibo', trigger: 'automatic', stage: 'keepalive', status: 'started' });
+    const tabResult = await keepAliveWeiboTab({
+      url: weiboSsoRenewUrl(startedAt),
+      ...(settleMs !== undefined ? { settleMs } : {}),
+      ...(maxWaitMs !== undefined ? { maxWaitMs } : {}),
+    });
+    if (tabResult.skipped) {
+      await logDiagnostic({
+        provider: 'weibo',
+        trigger: 'automatic',
+        stage: 'keepalive',
+        status: 'skipped',
+        reason: 'weibo_no_window',
+        durationMs: Date.now() - startedAt,
+      });
+      return { status: 'skipped_no_window' };
+    }
+    if (!tabResult.ok) {
+      await logDiagnostic({
+        provider: 'weibo',
+        trigger: 'automatic',
+        stage: 'keepalive',
+        status: 'retryable_error',
+        reason: 'weibo_renew_unconfirmed',
+        durationMs: Date.now() - startedAt,
+      });
+      return { status: 'error' };
+    }
+
+    const completedAt = Date.now();
+    const postStatus = await checkWeiboSession();
+    const postSnapshot = await readWeiboSessionSnapshot();
+    const rotated = Boolean(postSnapshot.hash && postSnapshot.hash !== preSnapshot.hash);
+    if (postStatus === 'logged_in' || rotated) {
+      const successReason = decision.reason === 'expired'
+        ? 'weibo_expired_renew'
+        : 'weibo_proactive_renew';
+      await recordProvider('weibo', {
+        lastKeepAliveAt: completedAt,
+        lastKeepAliveTabAt: completedAt,
+      });
+      await logDiagnostic({
+        provider: 'weibo',
+        trigger: 'automatic',
+        stage: 'keepalive',
+        status: 'ok',
+        reason: successReason,
+        durationMs: completedAt - startedAt,
+      });
+      void automaticSync('keepalive:weibo', ['weibo']);
+      return { status: 'ok', reason: successReason };
+    }
+
+    await recordProvider('weibo', { lastKeepAliveTabAt: completedAt });
+    await logDiagnostic({
+      provider: 'weibo',
+      trigger: 'automatic',
+      stage: 'keepalive',
+      status: 'retryable_error',
+      reason: 'weibo_renew_unconfirmed',
+      durationMs: completedAt - startedAt,
+    });
+    return { status: 'error', reason: 'weibo_renew_unconfirmed' };
   }
 
   const ok = await keepAliveFetch(KEEPALIVE_URLS[provider]);
@@ -826,8 +1027,8 @@ async function keepAliveProvider(provider, options = {}) {
 }
 
 function runKeepAlive({ providers = PROVIDERS, force = false, settleMs, maxWaitMs } = {}) {
-  if (keepAlivePromise) return keepAlivePromise;
-  const run = (async () => {
+  if (keepAlivePromise && !force) return keepAlivePromise;
+  const run = (keepAlivePromise ? keepAlivePromise.catch(() => undefined) : Promise.resolve()).then(async () => {
     await loadState();
     if (!state.enabled || !state.keepAliveEnabled) {
       return { status: 'paused' };
@@ -840,12 +1041,13 @@ function runKeepAlive({ providers = PROVIDERS, force = false, settleMs, maxWaitM
         continue;
       }
       results[provider] = await keepAliveProvider(provider, {
+        force,
         ...(settleMs !== undefined ? { settleMs } : {}),
         ...(maxWaitMs !== undefined ? { maxWaitMs } : {}),
       });
     }
     return results;
-  })();
+  });
   keepAlivePromise = run.finally(() => {
     if (keepAlivePromise === run) {
       keepAlivePromise = null;
@@ -990,11 +1192,11 @@ function registerListeners() {
   if (!browser?.runtime || !browser.alarms || !browser.cookies) return;
 
   browser.runtime.onInstalled?.addListener(() => {
-    void ensurePeriodicAlarm().then(() => automaticSync('installed'));
+    void ensurePeriodicAlarm({ forceRecreate: true }).then(() => automaticSync('installed'));
   });
   browser.runtime.onStartup?.addListener(() => {
     void cleanupOrphanKeepAliveTab();
-    void ensurePeriodicAlarm();
+    void ensurePeriodicAlarm({ forceRecreate: true });
     void automaticSync('startup');
   });
   browser.alarms.onAlarm?.addListener((alarm) => {

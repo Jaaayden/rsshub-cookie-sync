@@ -23,3 +23,23 @@ test('summary distinguishes partial success and never diagnoses SSH from generic
   assert.equal(syncSummary(providers, ['twitter']).kind, 'error');
   assert.equal(syncSummary({}).kind, 'error');
 });
+
+test('diagnostic schema allows keepalive stage and Weibo renewal reasons while stripping secrets', () => {
+  const entries = sanitizeDiagnosticLog([
+    { time: 100, provider: 'weibo', stage: 'keepalive', status: 'ok', reason: 'weibo_proactive_renew', cookie: 'SECRET', durationMs: 420 },
+    { time: 200, provider: 'weibo', stage: 'keepalive', status: 'retryable_error', reason: 'weibo_renew_unconfirmed', token: 'SECRET', durationMs: 1200 },
+    { time: 300, provider: 'weibo', stage: 'keepalive', status: 'skipped', reason: 'weibo_no_window', durationMs: 5 },
+    { time: 400, provider: 'weibo', stage: 'keepalive', status: 'ok', reason: 'SECRET_REASON', durationMs: 10 },
+  ]);
+  assert.equal(entries.length, 4);
+  assert.deepEqual(
+    entries.map((e) => [e.stage, e.status, e.reason]),
+    [
+      ['keepalive', 'ok', 'weibo_proactive_renew'],
+      ['keepalive', 'retryable_error', 'weibo_renew_unconfirmed'],
+      ['keepalive', 'skipped', 'weibo_no_window'],
+      ['keepalive', 'ok', null],
+    ],
+  );
+  assert.equal(JSON.stringify(entries).includes('SECRET'), false);
+});

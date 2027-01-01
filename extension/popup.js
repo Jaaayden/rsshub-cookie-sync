@@ -13,6 +13,8 @@ const RESULT_LABELS = Object.freeze({
   permission_required: ['需授权', 'warning'],
   missing_cookie: ['未找到 Cookie', 'warning'],
   paused: ['已暂停', 'warning'],
+  ok: ['正常', 'good'],
+  skipped: ['已跳过', 'warning'],
 });
 const REASON_LABELS = Object.freeze({
   permission_denied: '站点权限未授予',
@@ -351,14 +353,14 @@ globalThis.chrome?.storage?.onChanged?.addListener((changes, areaName) => {
 
 const logOutput = document.querySelector('#diagnostic-output');
 const logNotice = document.querySelector('#diagnostic-notice');
-const stageLabels = { collect: '采集', native: '上传及服务端处理', complete: '完成' };
+const stageLabels = { collect: '采集', native: '上传及服务端处理', complete: '完成', keepalive: '后台保活' };
 async function loadDiagnostics() {
   try {
     const response = await sendMessage({ type: 'get-diagnostics' });
     if (!response?.ok) throw new Error('unavailable');
     const entries = sanitizeDiagnosticLog(response.entries);
     logOutput.textContent = entries.length ? entries.slice().reverse().map((entry) =>
-      `${new Date(entry.time).toLocaleString()} · ${PROVIDER_LABELS[entry.provider]} · ${entry.trigger === 'manual' ? '手动' : '自动'}\n${stageLabels[entry.stage]} / ${RESULT_LABELS[entry.status]?.[0] ?? (entry.status === 'started' ? '开始' : entry.status)}${entry.durationMs === null ? '' : ` / ${entry.durationMs}ms`}${entry.stage === 'complete' && entry.reason ? `\n${REASON_LABELS[entry.reason] ?? diagnosticReasonLabel(entry.reason)}` : ''}${entry.stage === 'complete' && entry.status === 'retryable_error' && !entry.reason ? '\n未返回具体原因，请确认 Host 和服务端均已升级。' : ''}`
+      `${new Date(entry.time).toLocaleString()} · ${PROVIDER_LABELS[entry.provider]} · ${entry.trigger === 'manual' ? '手动' : '自动'}\n${stageLabels[entry.stage]} / ${RESULT_LABELS[entry.status]?.[0] ?? (entry.status === 'started' ? '开始' : entry.status)}${entry.durationMs === null ? '' : ` / ${entry.durationMs}ms`}${(entry.stage === 'complete' || (entry.stage === 'keepalive' && entry.status !== 'started')) && entry.reason ? `\n${REASON_LABELS[entry.reason] ?? diagnosticReasonLabel(entry.reason)}` : ''}${entry.stage === 'complete' && entry.status === 'retryable_error' && !entry.reason ? '\n未返回具体原因，请确认 Host 和服务端均已升级。' : ''}`
     ).join('\n\n') : '暂无日志。点击某个站点的“重试此站点”后再刷新。';
     logNotice.textContent = `最近 ${entries.length} 条记录（最多 200 条）。`;
     return entries;

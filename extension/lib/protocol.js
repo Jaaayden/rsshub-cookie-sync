@@ -62,6 +62,10 @@ export const DIAGNOSTIC_REASON_LABELS = Object.freeze({
   zhihu_missing_dc0: '知乎缺少 d_c0，请确认站点权限并在同一浏览器配置中登录后重试',
   zhihu_missing_zc0: '知乎缺少 z_c0，请在同一浏览器配置中登录后重试',
   zhihu_ambiguous_session: '知乎存在冲突的登录或设备 Cookie，请在同一浏览器配置中重新登录',
+  weibo_proactive_renew: '微博登录态接近 7 天周期，已通过 SSO 提前续签',
+  weibo_expired_renew: '检测到微博登录态已过期，已通过 SSO 自动续签',
+  weibo_renew_unconfirmed: '微博后台续签未能确认登录态恢复，可能需要手动登录',
+  weibo_no_window: '当前无打开的浏览器窗口，跳过微博后台续签',
 });
 
 export function diagnosticReasonLabel(reason) {
@@ -128,13 +132,15 @@ export function sanitizeHostResult(result, provider) {
   return reason ? { status, reason } : { status };
 }
 
-const DIAGNOSTIC_STAGES = new Set(['collect', 'native', 'complete']);
+const DIAGNOSTIC_STAGES = new Set(['collect', 'native', 'complete', 'keepalive']);
 const DIAGNOSTIC_STATUSES = new Set([
   ...HOST_RESULT_STATUSES,
   'started',
   'collected',
   'permission_required',
   'missing_cookie',
+  'ok',
+  'skipped',
 ]);
 const MAX_DIAGNOSTIC_ENTRIES = 200;
 const MAX_DIAGNOSTIC_DURATION_MS = 24 * 60 * 60 * 1000;

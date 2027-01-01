@@ -5,6 +5,9 @@ import {
   DEFAULT_DEBOUNCE_MS,
   KEEPALIVE_PERIOD_MS,
   MAX_DEBOUNCE_WAIT_MS,
+  WEIBO_EXPIRED_TAB_COOLDOWN_MS,
+  WEIBO_PROACTIVE_RENEW_AGE_MS,
+  WEIBO_PROACTIVE_TAB_COOLDOWN_MS,
   createDefaultActivity,
   createDefaultState,
   UPLOAD_REFRESH_MS,
@@ -15,6 +18,7 @@ import {
   parseDebounceAlarm,
   sanitizeActivity,
   sanitizeState,
+  shouldRenewWeiboSession,
   updateProviderState,
 } from '../lib/state.js';
 
@@ -43,6 +47,7 @@ test('default and persisted state contain metadata only', () => {
     lastSyncAt: 123,
     lastUploadAt: null,
     lastKeepAliveAt: null,
+    lastKeepAliveTabAt: null,
     lastResult: 'promoted',
     lastReason: 'ok',
   });
@@ -64,6 +69,7 @@ test('provider updates persist hash and safe status but never a Cookie header', 
     lastSyncAt: 1700000000000,
     lastUploadAt: null,
     lastKeepAliveAt: null,
+    lastKeepAliveTabAt: null,
     lastResult: 'candidate_saved',
     lastReason: 'ok',
   });
@@ -155,9 +161,82 @@ test('activity state sanitizes metadata only and strips arbitrary fields', () =>
 
 test('isKeepAliveDue respects per-provider intervals', () => {
   const now = 10_000_000_000;
+  assert.equal(KEEPALIVE_PERIOD_MS.weibo, 25 * 60 * 1000);
   assert.equal(isKeepAliveDue({ lastKeepAliveAt: null }, 'weibo', now), true);
   assert.equal(isKeepAliveDue({ lastKeepAliveAt: now - KEEPALIVE_PERIOD_MS.zhihu + 1000 }, 'zhihu', now), false);
   assert.equal(isKeepAliveDue({ lastKeepAliveAt: now - KEEPALIVE_PERIOD_MS.zhihu }, 'zhihu', now), true);
   assert.equal(isKeepAliveDue({ lastKeepAliveAt: now - KEEPALIVE_PERIOD_MS.weibo + 1000 }, 'weibo', now), false);
   assert.equal(isKeepAliveDue({ lastKeepAliveAt: now - KEEPALIVE_PERIOD_MS.weibo }, 'weibo', now), true);
+});
+
+test('shouldRenewWeiboSession enforces proactive 5-day renewal and cooldowns', () => {
+  const now = 1_800_000_000_000;
+  assert.deepEqual(shouldRenewWeiboSession({ sessionStatus: 'transient', force: true, now }), {
+    renew: true,
+    reason: 'forced',
+  });
+  assert.deepEqual(
+    shouldRenewWeiboSession({
+      sessionStatus: 'logged_in',
+      issuedAtMs: now - WEIBO_PROACTIVE_RENEW_AGE_MS + 1000,
+      now,
+    }),
+    { renew: false, reason: 'healthy' },
+  );
+  assert.deepEqual(
+    shouldRenewWeiboSession({
+      sessionStatus: 'logged_in',
+      issuedAtMs: now - WEIBO_PROACTIVE_RENEW_AGE_MS,
+      lastTabAt: now - WEIBO_PROACTIVE_TAB_COOLDOWN_MS,
+      now,
+    }),
+    { renew: true, reason: 'proactive_age' },
+  );
+  assert.deepEqual(
+    shouldRenewWeiboSession({
+      sessionStatus: 'logged_in',
+      issuedAtMs: now - WEIBO_PROACTIVE_RENEW_AGE_MS,
+      lastTabAt: now - WEIBO_PROACTIVE_TAB_COOLDOWN_MS + 1000,
+      now,
+    }),
+    { renew: false, reason: 'cooldown' },
+  );
+  assert.deepEqual(
+    shouldRenewWeiboSession({
+      sessionStatus: 'logged_out',
+      lastTabAt: now - WEIBO_EXPIRED_TAB_COOLDOWN_MS,
+      now,
+    }),
+    { renew: true, reason: 'expired' },
+  );
+  assert.deepEqual(
+    shouldRenewWeiboSession({
+      sessionStatus: 'logged_out',
+      lastTabAt: now - WEIBO_EXPIRED_TAB_COOLDOWN_MS + 1000,
+      now,
+    }),
+    { renew: false, reason: 'cooldown' },
+  );
+  assert.deepEqual(
+    shouldRenewWeiboSession({
+      sessionStatus: 'logged_in',
+      issuedAtMs: null,
+      lastTabAt: now - WEIBO_PROACTIVE_RENEW_AGE_MS + 1000,
+      now,
+    }),
+    { renew: false, reason: 'healthy' },
+  );
+  assert.deepEqual(
+    shouldRenewWeiboSession({
+      sessionStatus: 'logged_in',
+      issuedAtMs: null,
+      lastTabAt: now - WEIBO_PROACTIVE_RENEW_AGE_MS,
+      now,
+    }),
+    { renew: true, reason: 'proactive_unknown_age' },
+  );
+  assert.deepEqual(shouldRenewWeiboSession({ sessionStatus: 'transient', now }), {
+    renew: false,
+    reason: 'transient',
+  });
 });

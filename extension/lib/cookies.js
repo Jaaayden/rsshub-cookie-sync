@@ -280,6 +280,76 @@ export function validateCookieHeader(value, { allowEmpty = false } = {}) {
 
 export const ZHIHU_SYNC_COOKIE_NAMES = Object.freeze(['d_c0', 'z_c0']);
 export const WEIBO_SYNC_COOKIE_NAMES = Object.freeze(['ALF', 'SCF', 'SUB', 'SUBP', 'SSOLoginState']);
+export const WEIBO_ALF_TTL_SECONDS = 30 * 24 * 60 * 60;
+const MIN_REASONABLE_EPOCH_SECONDS = 1577836800; // 2020-01-01T00:00:00Z
+const MAX_REASONABLE_EPOCH_SECONDS = 4102444800; // 2100-01-01T00:00:00Z
+
+export function isValidWeiboUid(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0;
+  }
+  return typeof value === 'string' && /^[1-9][0-9]{0,31}$/u.test(value);
+}
+
+function parseWeiboCookiePairs(header) {
+  const byName = new Map();
+  if (typeof header !== 'string' || header.length === 0) return byName;
+  for (const rawPair of header.split(';')) {
+    const pair = rawPair.trim();
+    if (!pair) continue;
+    const eq = pair.indexOf('=');
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    if (value) byName.set(name, value);
+  }
+  return byName;
+}
+
+function parseReasonableEpochSeconds(raw) {
+  if (typeof raw !== 'string' || !/^[0-9]{10}$/u.test(raw)) return null;
+  const seconds = Number(raw);
+  if (!Number.isSafeInteger(seconds)) return null;
+  if (seconds < MIN_REASONABLE_EPOCH_SECONDS || seconds > MAX_REASONABLE_EPOCH_SECONDS) {
+    return null;
+  }
+  return seconds;
+}
+
+/**
+ * Estimate when the current Weibo session was issued from SSOLoginState or
+ * (ALF - 30 days). Returns Unix epoch milliseconds, or null when unavailable.
+ */
+export function parseWeiboSessionIssuedAtMs(header) {
+  const pairs = parseWeiboCookiePairs(header);
+  const ssoIssued = parseReasonableEpochSeconds(pairs.get('SSOLoginState'));
+  if (ssoIssued !== null) return ssoIssued * 1000;
+  const alfExpires = parseReasonableEpochSeconds(pairs.get('ALF'));
+  if (alfExpires !== null) {
+    const inferred = alfExpires - WEIBO_ALF_TTL_SECONDS;
+    if (inferred >= MIN_REASONABLE_EPOCH_SECONDS && inferred <= MAX_REASONABLE_EPOCH_SECONDS) {
+      return inferred * 1000;
+    }
+  }
+  return null;
+}
+
+/**
+ * Classify a response from https://m.weibo.cn/api/config into
+ * 'logged_in' | 'logged_out' | 'transient'.
+ */
+export function classifyWeiboConfigResponse(status, payload) {
+  if (status === 401) return 'logged_out';
+  if (!Number.isFinite(status) || status < 200 || status >= 300) return 'transient';
+  if (!payload || typeof payload !== 'object') return 'transient';
+  if (payload.ok === -100) return 'logged_out';
+  if (payload.ok !== 1) return 'transient';
+  const data = payload.data && typeof payload.data === 'object' ? payload.data : payload;
+  const uid = data.uid ?? data.user?.uid ?? data.user?.id;
+  if (data.login === true && isValidWeiboUid(uid)) return 'logged_in';
+  if (data.login === false) return 'logged_out';
+  return 'transient';
+}
 
 /**
  * Keep only Zhihu's device and login cookies (d_c0 + z_c0) so transient

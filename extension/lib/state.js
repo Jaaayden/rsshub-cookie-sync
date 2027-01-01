@@ -9,12 +9,15 @@ import {
 
 export const DEFAULT_DEBOUNCE_MS = 2 * 60 * 1000;
 export const PERIODIC_SYNC_MINUTES = 15;
-export const KEEPALIVE_INTERVAL_MINUTES = 60;
+export const KEEPALIVE_INTERVAL_MINUTES = 30;
 export const KEEPALIVE_PERIOD_MS = Object.freeze({
   zhihu: 12 * 60 * 60 * 1000,
-  weibo: 24 * 60 * 60 * 1000,
+  weibo: 25 * 60 * 1000,
   twitter: 12 * 60 * 60 * 1000,
 });
+export const WEIBO_PROACTIVE_RENEW_AGE_MS = 5 * 24 * 60 * 60 * 1000;
+export const WEIBO_PROACTIVE_TAB_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+export const WEIBO_EXPIRED_TAB_COOLDOWN_MS = 60 * 60 * 1000;
 // A trailing debounce that is restarted by every change would never fire while
 // cookies keep changing.  Cap the total wait; the periodic sync is the fallback.
 export const MAX_DEBOUNCE_WAIT_MS = 10 * 60 * 1000;
@@ -39,6 +42,7 @@ export function createProviderState() {
     lastSyncAt: null,
     lastUploadAt: null,
     lastKeepAliveAt: null,
+    lastKeepAliveTabAt: null,
     lastResult: null,
     lastReason: null,
   };
@@ -87,6 +91,7 @@ export function sanitizeState(raw) {
       lastSyncAt: safeTimestamp(candidate?.lastSyncAt),
       lastUploadAt: safeTimestamp(candidate?.lastUploadAt),
       lastKeepAliveAt: safeTimestamp(candidate?.lastKeepAliveAt),
+      lastKeepAliveTabAt: safeTimestamp(candidate?.lastKeepAliveTabAt),
       lastResult: safeResult(candidate?.lastResult),
       lastReason: safeReason(candidate?.lastReason),
     };
@@ -116,6 +121,9 @@ export function updateProviderState(rawState, provider, metadata = {}) {
   providerState.lastSyncAt = safeTimestamp(metadata.now) ?? providerState.lastSyncAt;
   if (metadata.lastKeepAliveAt !== undefined) {
     providerState.lastKeepAliveAt = safeTimestamp(metadata.lastKeepAliveAt) ?? providerState.lastKeepAliveAt;
+  }
+  if (metadata.lastKeepAliveTabAt !== undefined) {
+    providerState.lastKeepAliveTabAt = safeTimestamp(metadata.lastKeepAliveTabAt) ?? providerState.lastKeepAliveTabAt;
   }
   if (metadata.result !== undefined && CONFIRMED_RESULTS.has(result.status)) {
     // The server just confirmed this Cookie; remember when.
@@ -220,6 +228,49 @@ export function isKeepAliveDue(providerState, provider, now = Date.now()) {
   if (!providerState || !Number.isFinite(providerState.lastKeepAliveAt)) return true;
   const age = now - providerState.lastKeepAliveAt;
   return !Number.isFinite(age) || age < 0 || age >= period;
+}
+
+/**
+ * Decide whether the Weibo keep-alive should open a background SSO tab.
+ */
+export function shouldRenewWeiboSession({
+  sessionStatus,
+  issuedAtMs = null,
+  lastTabAt = null,
+  now = Date.now(),
+  force = false,
+} = {}) {
+  if (force) {
+    return { renew: true, reason: 'forced' };
+  }
+  const hasRecentTab = (cooldownMs) => {
+    if (!Number.isFinite(lastTabAt)) return false;
+    const elapsed = now - lastTabAt;
+    return Number.isFinite(elapsed) && elapsed >= 0 && elapsed < cooldownMs;
+  };
+  if (sessionStatus === 'logged_out') {
+    if (hasRecentTab(WEIBO_EXPIRED_TAB_COOLDOWN_MS)) {
+      return { renew: false, reason: 'cooldown' };
+    }
+    return { renew: true, reason: 'expired' };
+  }
+  if (sessionStatus === 'logged_in') {
+    if (Number.isFinite(issuedAtMs)) {
+      const age = now - issuedAtMs;
+      if (Number.isFinite(age) && age >= 0 && age < WEIBO_PROACTIVE_RENEW_AGE_MS) {
+        return { renew: false, reason: 'healthy' };
+      }
+      if (hasRecentTab(WEIBO_PROACTIVE_TAB_COOLDOWN_MS)) {
+        return { renew: false, reason: 'cooldown' };
+      }
+      return { renew: true, reason: 'proactive_age' };
+    }
+    if (hasRecentTab(WEIBO_PROACTIVE_RENEW_AGE_MS)) {
+      return { renew: false, reason: 'healthy' };
+    }
+    return { renew: true, reason: 'proactive_unknown_age' };
+  }
+  return { renew: false, reason: 'transient' };
 }
 
 export function canSkipUpload(providerState, hash, reason, now) {

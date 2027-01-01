@@ -3,13 +3,17 @@ import assert from 'node:assert/strict';
 
 import {
   COOKIE_TARGETS,
+  WEIBO_ALF_TTL_SECONDS,
   WEIBO_SYNC_COOKIE_NAMES,
   ZHIHU_SYNC_COOKIE_NAMES,
   applicableCookies,
+  classifyWeiboConfigResponse,
   cookieAppliesToTarget,
   fingerprint,
   isCookieTargetUrl,
   isSyncRelevantCookieChange,
+  isValidWeiboUid,
+  parseWeiboSessionIssuedAtMs,
   prepareWeiboSyncHeader,
   prepareZhihuSyncHeader,
   serializeCookieHeader,
@@ -129,6 +133,37 @@ test('Weibo sync keeps only core session cookies and change filter ignores track
   assert.equal(isSyncRelevantCookieChange('zhihu', cookie({ name: 'd_c0', domain: '.zhihu.com', hostOnly: false, secure: false })), true);
   assert.equal(isSyncRelevantCookieChange('weibo', cookie({ name: 'M_WEIBOCN_PARAMS', domain: '.weibo.cn', hostOnly: false })), false);
   assert.equal(isSyncRelevantCookieChange('weibo', cookie({ name: 'SUB', domain: '.weibo.cn', hostOnly: false })), true);
+});
+
+test('Weibo session age parsing and config response classification are strict', () => {
+  const ssoSec = 1798779835;
+  assert.equal(
+    parseWeiboSessionIssuedAtMs(`SUB=x; SSOLoginState=${ssoSec}; ALF=${ssoSec + WEIBO_ALF_TTL_SECONDS}`),
+    ssoSec * 1000,
+  );
+  assert.equal(
+    parseWeiboSessionIssuedAtMs(`SUB=x; ALF=${ssoSec + WEIBO_ALF_TTL_SECONDS}`),
+    ssoSec * 1000,
+  );
+  assert.equal(parseWeiboSessionIssuedAtMs('SUB=x; SSOLoginState=bad; ALF=123'), null);
+  assert.equal(parseWeiboSessionIssuedAtMs('SUB=x; ALF=1577836800'), null);
+  assert.equal(parseWeiboSessionIssuedAtMs(''), null);
+
+  assert.equal(isValidWeiboUid(1758596601), true);
+  assert.equal(isValidWeiboUid('1758596601'), true);
+  assert.equal(isValidWeiboUid(0), false);
+  assert.equal(isValidWeiboUid('0123'), false);
+  assert.equal(isValidWeiboUid('abc'), false);
+
+  assert.equal(classifyWeiboConfigResponse(200, { ok: 1, data: { login: true, uid: '1758596601' } }), 'logged_in');
+  assert.equal(classifyWeiboConfigResponse(200, { ok: 1, data: { login: true, user: { id: 1758596601 } } }), 'logged_in');
+  assert.equal(classifyWeiboConfigResponse(200, { ok: 1, data: { login: false } }), 'logged_out');
+  assert.equal(classifyWeiboConfigResponse(200, { ok: -100, msg: 'expired' }), 'logged_out');
+  assert.equal(classifyWeiboConfigResponse(401, null), 'logged_out');
+  assert.equal(classifyWeiboConfigResponse(403, { ok: 1, data: { login: true, uid: '1' } }), 'transient');
+  assert.equal(classifyWeiboConfigResponse(503, null), 'transient');
+  assert.equal(classifyWeiboConfigResponse(200, null), 'transient');
+  assert.equal(classifyWeiboConfigResponse(200, { ok: 1, data: { login: true } }), 'transient');
 });
 
 test('malformed cookie parts and injected controls are rejected', () => {
